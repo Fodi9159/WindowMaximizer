@@ -1,0 +1,125 @@
+using System;
+using System.Collections.Generic;
+using System.Text;
+
+internal static class TestProgram
+{
+    private static int _failed;
+
+    private static void Check(bool ok, string name)
+    {
+        Console.WriteLine((ok ? "PASS " : "FAIL ") + name);
+        if (!ok) _failed++;
+    }
+
+    private static void Equal<T>(T actual, T expected, string name)
+    {
+        bool ok = EqualityComparer<T>.Default.Equals(actual, expected);
+        Check(ok, ok ? name : $"{name} (expected {expected}, got {actual})");
+    }
+
+    private static int Main()
+    {
+        const string wpf = "HwndWrapper[LuaTools;;0123abcd-1234-5678-9abc-def012345678]";
+        Equal(Program.StableClass(wpf), "HwndWrapper[LuaTools;]", "WPF per-launch GUID is stripped");
+        Equal(Program.StableClass("Notepad"), "Notepad", "ordinary class is unchanged");
+        Equal(Program.StableClass("Avalonia-0123abcd-1234-5678-9abc-def012345678"), "Avalonia",
+            "Avalonia per-launch GUID is stripped");
+        Equal(Program.StableClass("Avalonia-Foo"), "Avalonia-Foo", "non-GUID Avalonia class is unchanged");
+
+        Equal(Program.BuildBaseKey("app.exe", wpf, ""), "app.exe|HwndWrapper[LuaTools;]",
+            "untitled key excludes title");
+        Equal(Program.BuildBaseKey("explorer.exe", "CabinetWClass", "Docs - File Explorer"),
+            "explorer.exe|CabinetWClass|Docs - File Explorer", "titled key includes title");
+
+        string pathA = Program.BuildBaseKey("app.exe", "Class", "Title", @"C:\Apps\A\app.exe");
+        string pathB = Program.BuildBaseKey("app.exe", "Class", "Title", @"C:\Apps\B\app.exe");
+        Check(pathA != pathB, "same exe name in different folders gets a different key");
+        Equal(Program.PathHash(@"C:\Apps\A\app.exe"), Program.PathHash(@"c:\apps\a\APP.EXE"),
+            "path hash ignores case");
+        Equal(Program.PathHash(@"C:\Apps\A\app.exe").Length, 12, "path hash is short");
+
+        LegacyMigrationCheck();
+        LegacyMigrationKeepsNewerRecord();
+
+        string a = Program.RegValueName("app.exe|Class|Title");
+        string b = Program.RegValueName("app.exe|Class|Title");
+        string c = Program.RegValueName("app.exe|Class|Other");
+        Equal(a, b, "registry value name is stable");
+        Equal(a.Length, 40, "registry value name is SHA-1 length");
+        Check(a != c, "different keys produce different registry names");
+        Check(a == a.ToLowerInvariant(), "registry value name is lowercase hex");
+
+        var map = new Dictionary<IntPtr, (string BaseKey, int Instance)>();
+        IntPtr h1 = (IntPtr)1, h2 = (IntPtr)2, h3 = (IntPtr)3;
+        Equal(Program.AssignInstance(h1, "k", map), 1, "first instance is plain slot");
+        Equal(Program.AssignInstance(h2, "k", map), 2, "second instance gets #2");
+        Equal(Program.AssignInstance(h1, "k", map), 1, "existing window keeps its slot");
+        Equal(Program.AssignInstance(h3, "k", map), 3, "third instance gets #3");
+        Equal(Program.AssignInstance(h2, "other", map), 1, "a new base key starts at 1");
+
+        Console.WriteLine(_failed == 0 ? "All checks passed." : $"{_failed} check(s) failed.");
+        return _failed == 0 ? 0 : 1;
+    }
+
+    private const string RegRoot = @"Software\WindowMaximizer";
+
+    private static void LegacyMigrationCheck()
+    {
+        string id = Guid.NewGuid().ToString("N");
+        string key = "testmig-" + id + "|Class|Title";
+        string legacy = "testmig-" + id + "|Class";
+        string name = Program.RegValueName(key);
+        string oldName = Program.RegValueName(legacy);
+        string boundsName = Program.RegValueName(key + "|bounds");
+        string oldBoundsName = Program.RegValueName(legacy + "|bounds");
+        try
+        {
+            using (var reg = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(RegRoot))
+            {
+                reg!.SetValue(oldName, 1, Microsoft.Win32.RegistryValueKind.DWord);
+                reg.SetValue(oldBoundsName, "10,20,300,200", Microsoft.Win32.RegistryValueKind.String);
+            }
+            Program.AdoptLegacyRecord(key, legacy);
+            using (var reg = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(RegRoot))
+            {
+                Equal(reg!.GetValue(name) as int?, 1, "legacy record moves to the path key");
+                Check(reg.GetValue(oldName) == null, "migrated legacy state is removed");
+                Equal(reg.GetValue(boundsName) as string, "10,20,300,200", "legacy bounds move with the state");
+                Check(reg.GetValue(oldBoundsName) == null, "migrated legacy bounds are removed");
+            }
+        }
+        finally
+        {
+            using var reg = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(RegRoot);
+            foreach (string value in new[] { name, oldName, boundsName, oldBoundsName })
+                reg?.DeleteValue(value, false);
+        }
+    }
+
+    private static void LegacyMigrationKeepsNewerRecord()
+    {
+        string id = Guid.NewGuid().ToString("N");
+        string key = "testmig-" + id + "|Class|Title";
+        string legacy = "testmig-" + id + "|Class";
+        string name = Program.RegValueName(key);
+        string oldName = Program.RegValueName(legacy);
+        try
+        {
+            using (var reg = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(RegRoot))
+            {
+                reg!.SetValue(name, 0, Microsoft.Win32.RegistryValueKind.DWord);
+                reg.SetValue(oldName, 1, Microsoft.Win32.RegistryValueKind.DWord);
+            }
+            Program.AdoptLegacyRecord(key, legacy);
+            using (var reg = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(RegRoot))
+                Equal(reg!.GetValue(name) as int?, 0, "an existing path record wins over the legacy one");
+        }
+        finally
+        {
+            using var reg = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(RegRoot);
+            foreach (string value in new[] { name, oldName })
+                reg?.DeleteValue(value, false);
+        }
+    }
+}

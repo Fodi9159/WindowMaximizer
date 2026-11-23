@@ -14,8 +14,21 @@ so maximize a folder, minimize it, and reopen it and it stays maximized.
 Once a window is maximized, it **stays maximized** through minimize + reopen,
 no time limit: re-activating it (reopening the folder, or the window being
 restored) brings it back maximized no matter how long ago the maximize was.
-The only thing that ends that intent is an explicit **Restore** (un-maximizing
-a maximized window); after that the app leaves the window alone.
+That includes the shell re-showing a folder window that is already open:
+A window that is restored to normal stays normal. The app does not re-maximize
+a live window after a restore, whichever way it was done (title bar, taskbar,
+keyboard, or a programmatic demote); the only thing that ends the remembered
+maximize is the window going normal. A window's old "closed maximized" record
+is never used to re-maximize a window that is already open and normal.
+
+One exception: during the first 2 seconds by default (the **Open re-assert
+window** timer) after a window opens from a maximized close record, if the app demotes itself while starting (LuaTools/WPF does this
+on show), it puts the window back with no attempt limit. This also covers apps
+whose shortcut opens them maximized directly. A Restore you pick in that window
+is recognized (title-bar click, taskbar/system menu, Win+Down, or Alt+Space)
+and is left alone. After that window, every restore is yours. The close record itself never expires,
+so every future reopen still comes back maximized. A manual maximize does not
+enable this.
 
 **State is remembered per window**, not per app: each Explorer folder keeps its
 own state (two folders can differ, one maximized, one normal), and every UWP
@@ -33,17 +46,18 @@ restore state. Right-click the tray icon for the menu:
   auto-start at sign-in. Creates a scheduled task (`WindowMaximizer`, logon
   trigger, highest privileges) that starts the app **as administrator with no
   UAC prompt**. See below for why that matters.
-- **Restart as administrator**: needed for apps that run elevated (see below).
+- **Timers...**: opens a dialog for every polling interval, settle delay and
+  timeout (all in milliseconds). Applies immediately.
+- **Theme**: System (default, follows Windows), Light, or Dark.
 - **Exit**: closes the app.
 
 ### Elevated windows (e.g. Task Manager)
 
 On Windows 11, Task Manager runs at a higher privilege level, and Windows
-silently refuses window changes from non-admin apps. So the watcher can record
-that Task Manager closed maximized but **cannot restore it unless it is itself
-running as administrator**. If a restore is blocked you'll get a tray
-notification. Choose **Restart as administrator** from the menu. This applies
-to any window of an elevated process.
+silently refuses window changes from non-admin apps. WindowMaximizer always runs
+as administrator (the manifest requires it), so it can restore elevated windows.
+If a restore is still blocked you'll get a tray notification; this applies to any
+window of an elevated process.
 
 Auto-start is implemented as a scheduled task with `RunLevel=HighestAvailable`,
 so at sign-in the app is already elevated, so no UAC prompt, no need to manually
@@ -57,23 +71,83 @@ WindowMaximizer.exe --autostart on|off     # exit code 0 = ok
 WindowMaximizer.exe --autostart query      # exit code 0 = enabled, 1 = disabled
 ```
 
-Activity is logged to `WindowMaximizer.log` next to the exe (falls back to
-`%LOCALAPPDATA%` if the exe's folder isn't writable). `--verbose` logs every
+Activity is logged to `WindowMaximizer.log` in `%LOCALAPPDATA%` (falls back to
+the exe's folder if that isn't writable). At 2 MB the log is rotated to
+`WindowMaximizer.log.old`; one old file is kept. `--verbose` logs every
 window every poll plus a periodic heartbeat with watcher-pass and census-scan
 timings and managed-heap size.
+
+### Timers
+
+Right-click the tray icon and choose **Timers...** to edit every timing value in
+one dialog. All values are milliseconds, stored as DWORDs under
+`HKCU\Software\WindowMaximizer`, and re-read once a second, so changes apply
+without a restart. The dialog clamps each value to a safe range and has a
+**Defaults** button. **Apply** saves and keeps the dialog open; **OK** saves and
+closes; **Cancel** closes without saving (anything already applied stays).
+
+| Setting | Default | What it controls |
+| --- | ---: | --- |
+| Single-window settle | 150 | Wait before placing a lone window. `0` writes immediately. |
+| Multi-window settle | 500 | Wait while the process has several windows open. `0` writes immediately. |
+| Candidate recheck | 50 | Recheck rate for a just-opened window while its title settles. |
+| Fast placement poll | 200 | Placement poll while a maximized window exists. |
+| Full pass poll | 250 | Full-pass rate while a reopen, close or restore is pending. |
+| Fallback safety poll | 2000 | Idle safety-net poll for events the shell hook misses. |
+| No-poll candidate recheck | 100 | Recheck rate for a just-opened window when every other poll is off. |
+| Window text read | 300 | `SendMessageTimeout` limit for reading a window title. |
+| Restore give-up | 15000 | How long to keep trying to restore a window that refuses. |
+| Restore retry gap | 1000 | Minimum gap between attempts to restore a window that refuses. |
+| Explorer folder lookup | 250 | How long to wait for Explorer's shell location before using its title. |
+| Open re-assert window | 2000 | How long after an automatic open restore an app self-demote is put back. |
+| User restore click window | 1500 | How long a caption/taskbar Restore click suppresses the startup re-assert. |
+| Un-maximize commit | 650 | How long a normal reading must last before it counts as a real restore. |
+| Maximize history | 2500 | How long a recent maximize can decide the close state and fast polling. |
+| Reappear grace | 2000 | How long a re-shown window is watched for a self-demote. |
+| Title settle | 5000 | How long Explorer's generic title may settle into the folder name. |
+| Reopen grace | 5000 | How long after a close a re-show counts as a reopen. |
+| Close group settle | 1000 | Quiet time before a close group is written. |
+| Close group maximum | 3000 | Maximum time a close group waits for sibling closes. |
+| State cleanup | 10000 | How often stale per-window bookkeeping is pruned. |
+
+Each row has an **On** checkbox. Uncheck it to ignore that timer while testing:
+settle and grace values act as `0` (immediate or disabled), a disabled poll
+falls back to the next slower poll, the text timeout drops to no wait, restore
+give-up retries forever, the no-poll candidate recheck stops, Explorer lookup
+skips the fast path and waits for the title, and state cleanup never prunes. The state is
+stored as `<Name>Enabled` (DWORD `0`/`1`) beside each value. **Defaults**
+re-enables every row as well as restoring the default values. The dialog uses
+two columns so every row fits on a normal screen.
+
+The two settle values exist because an app can still be building its native
+window when Windows first reports it. A process with one visible window gets
+the short base, so a normal open still feels immediate. Once the process has
+more than one visible window it is rearranging itself (moving a tab to a new
+window, opening a split, creating a stack of dialogs), and every window of that
+process gets the multi-window delay. The ONLYOFFICE "Unpin tab to window" case
+is a multi-window transition: it makes several short-lived windows, and writing
+placement into one of them used to blank the page.
+
+The registry names are `SettleMs`, `BaseSettleMs`, `CandidatePollMs`, and so on;
+the dialog writes them. A one-run override for the multi-window settle is
+`WindowMaximizer.exe --settle 250`.
 
 ## How it works
 
 - **Event-driven detection with a polling safety net.** A `SetWinEventHook`
   wakes the watcher the moment a window is created/shown/hidden/destroyed or
-  toggles maximize/minimize, so restores react within milliseconds. A 2-second
-  fallback poll catches any events Windows drops under load. Idle CPU is
+  toggles maximize/minimize, so restores react within milliseconds. A fallback poll (2 s by default)
+  catches any events Windows drops under load. Idle CPU is
   ~0.15% of one core (measured).
 - On each wake it enumerates top-level windows (visible, not cloaked, not owned,
   not tool windows) and reads each window's placement (`GetWindowPlacement`).
 - When a window disappears, its last state is recorded in the registry:
   `HKCU\Software\WindowMaximizer` (one DWORD per window key
-  `<exe>|<class>|<title>`, or `<exe>|<class>` when the window has no title).
+  `<exe>|<pathHash>|<class>|<title>`, or `<exe>|<pathHash>|<class>` when the
+  window has no title). The short path hash separates two programs that share
+  an exe name (for example two portable builds); records written before it
+  existed are moved to the path-aware key the first time a matching window is
+  seen, so two same-named executables stop sharing one record after the upgrade.
   A normal close also records its position/size (`left,top,right,bottom` string
   under the SHA-1 of `<key>|bounds`), restored with `SetWindowPlacement` on the
   next open (skipped when off-screen after a monitor change; a minimized window
@@ -101,14 +175,35 @@ timings and managed-heap size.
   closed-normal with saved bounds, its position/size is restored.
 - Closes are grouped per key (an app like Win11 Notepad owns several visible
   windows at once), and a short "recently maximized" history covers UWP's
-  teardown animation, which briefly reverts the frame to normal on close.
+  teardown animation, which briefly reverts the frame to normal on close. The
+  close state is read from the window's own placement in its hide/destroy event,
+  not only from the last poll, so a maximize followed by a close before the next
+  poll still records as maximized. A maximized close is written to the registry
+  at once (the group flush only refines it), so exiting or logging off right after
+  the close cannot lose it.
 - Window text is read with `SendMessageTimeout` (never `GetWindowText`, which
   blocks forever on a hung window), so a hung window anywhere on the system
   can never block the watcher. (Explorer first shows a generic "File Explorer"
   title, then the folder name; a window whose key changes is re-evaluated
   against the new key so the restore isn't missed.)
+- A window is left alone for a settle delay after it first appears on screen: a
+  placement write while the app is still building its native window can leave the
+  window blank. A lone window gets a short 150 ms base; once its process has more
+  than one visible window (a tab moved to a new window, a split, a dialog stack),
+  every window of that process gets the configured delay (500 ms by default). The
+  rule is the same for every app and toolkit (Win32, Explorer, UWP, WinForms, WPF,
+  Electron/Chromium, Qt), so no app-specific special case is needed. The restore is
+  applied on a later pass; a single-window open only pays the short base, while a
+  multi-window transition pays the longer wait. ONLYOFFICE's "Unpin tab to window"
+  used to open a blank window because of this race.
 - A `WM_DISPLAYCHANGE` message filter wakes the watcher on display changes
   (resolution, monitor plug/unplug) to re-maximize shrunk windows.
+- When the last live window of an app closes, the app also updates the `Run`
+  setting of the first matching shortcut it can find, so that launcher opens
+  the app in the same state. If two shortcuts point at different programs with
+  the same exe name, it skips the update rather than guessing. Dialogs,
+  Explorer and UWP host windows are never used for this, and an app with other
+  windows still open keeps its shortcut unchanged.
 
 ## Build
 
@@ -120,6 +215,20 @@ dotnet build -c Release
 ```
 
 The exe lands at `WindowMaximizer/bin/Release/net10.0-windows/WindowMaximizer.exe`.
+
+Run the unit checks with:
+
+```
+dotnet run --project WindowMaximizer.Tests/WindowMaximizer.Tests.csproj -c Release
+```
+
+With the tray app running, this closes and reopens a temp Explorer folder twice
+and checks maximized then normal restore. It also tests LuaTools when installed
+and not already running. It only closes the windows it opens.
+
+```
+powershell -ExecutionPolicy Bypass -File test-path-aware.ps1
+```
 
 The icon (`app.ico`, 16/24/32/48/256 px) is embedded in the exe and used as the
 tray icon.

@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <AssemblyName>WindowMaximizer.Tests</AssemblyName>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+  </PropertyGroup>
+  <ItemGroup>
+    <!-- Reference the built assembly directly so running the checks does not
+         rebuild the tray exe (which may be locked by the running app). -->
+    <Reference Include="WindowMaximizer">
+      <HintPath>..\WindowMaximizer\bin\Release\net10.0-windows\WindowMaximizer.dll</HintPath>
+      <Private>true</Private>
+    </Reference>
+  </ItemGroup>
+</Project>
