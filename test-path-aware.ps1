@@ -86,8 +86,9 @@ function Clear-State([string]$exe, [string]$exePath, [string]$cls, [string]$titl
     }
 }
 function Test-Cycle([string]$name, [scriptblock]$open, [string]$title, [string]$exe, [string]$exePath, [string]$cls) {
-    Clear-State $exe $exePath $cls $title
+    # Close first: a stale test window can write its state after the clear.
     Close-Title $title
+    Clear-State $exe $exePath $cls $title
     & $open
     $h = Wait-Title $title
     if ($h -eq [IntPtr]::Zero) { Check $false "$name window opened"; return }

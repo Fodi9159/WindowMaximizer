@@ -2996,8 +2996,12 @@ internal static class Program
                     var expected = TryGetExplorerExpectedKey(hwnd, exe, exePath, cls);
                     if (expected.HasValue)
                     {
-                        var (expTitle, expBase, expLegacyBase, expKey, expLegacyKey) = expected.Value;
-                        AdoptLegacyRecord(expKey, expLegacyKey);
+                        var (expTitle, expBase, expKey, expLegacyKey) = expected.Value;
+                        // Do not adopt the legacy record from the provisional
+                        // folder key: Explorer's final title can differ from
+                        // "name - File Explorer" (localized shells, special names),
+                        // and deleting the old record here would lose it. The
+                        // actual title path adopts it below.
                         bool expRestore;
                         if (pending.TryGetValue(expKey, out var epc))
                             expRestore = epc.Maximized;
@@ -3167,7 +3171,7 @@ internal static class Program
         // Local function: watcher thread only, shares hwndInstance for the
         // provisional instance slot (same slot the title path will reuse when the
         // title settles, since the base key matches).
-        (string Title, string BaseKey, string LegacyBaseKey, string Key, string LegacyKey)?
+        (string Title, string BaseKey, string Key, string LegacyKey)?
             TryGetExplorerExpectedKey(IntPtr hwnd, string exe, string exePath, string cls)
         {
             string? expTitle = RequestExplorerFolderTitle(hwnd);
@@ -3177,7 +3181,7 @@ internal static class Program
             int inst = AssignInstance(hwnd, expBase, hwndInstance);
             string expKey = inst <= 1 ? expBase : $"{expBase}|#{inst}";
             string expLegacyKey = inst <= 1 ? expLegacyBase : $"{expLegacyBase}|#{inst}";
-            return (expTitle, expBase, expLegacyBase, expKey, expLegacyKey);
+            return (expTitle, expBase, expKey, expLegacyKey);
         }
     }
 
