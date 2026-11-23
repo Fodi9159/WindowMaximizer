@@ -99,6 +99,7 @@ closes; **Cancel** closes without saving (anything already applied stays).
 | Restore give-up | 15000 | How long to keep trying to restore a window that refuses. |
 | Restore retry gap | 1000 | Minimum gap between attempts to restore a window that refuses. |
 | Explorer folder lookup | 250 | How long to wait for Explorer's shell location before using its title. |
+| Explorer lookup retry | 30000 | Delay before retrying the fast lookup after two timeouts. |
 | Open re-assert window | 2000 | How long after an automatic open restore an app self-demote is put back. |
 | User restore click window | 1500 | How long a caption/taskbar Restore click suppresses the startup re-assert. |
 | Un-maximize commit | 650 | How long a normal reading must last before it counts as a real restore. |
@@ -114,7 +115,8 @@ Each row has an **On** checkbox. Uncheck it to ignore that timer while testing:
 settle and grace values act as `0` (immediate or disabled), a disabled poll
 falls back to the next slower poll, the text timeout drops to no wait, restore
 give-up retries forever, the no-poll candidate recheck stops, Explorer lookup
-skips the fast path and waits for the title, and state cleanup never prunes. The state is
+skips the fast path and waits for the title, and state cleanup never prunes.
+Turning off Explorer lookup retry keeps the fast path off until restart. The state is
 stored as `<Name>Enabled` (DWORD `0`/`1`) beside each value. **Defaults**
 re-enables every row as well as restoring the default values. The dialog uses
 two columns so every row fits on a normal screen.
@@ -127,6 +129,9 @@ window, opening a split, creating a stack of dialogs), and every window of that
 process gets the multi-window delay. The ONLYOFFICE "Unpin tab to window" case
 is a multi-window transition: it makes several short-lived windows, and writing
 placement into one of them used to blank the page.
+
+Window records older than 90 days are pruned at startup, so browser tabs and
+one-off programs do not grow the registry forever.
 
 The registry names are `SettleMs`, `BaseSettleMs`, `CandidatePollMs`, and so on;
 the dialog writes them. A one-run override for the multi-window settle is

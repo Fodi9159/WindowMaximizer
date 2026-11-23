@@ -82,6 +82,7 @@ function Clear-State([string]$exe, [string]$exePath, [string]$cls, [string]$titl
     foreach ($key in @($new, $old)) {
         foreach ($name in @((Get-RegName $key), (Get-RegName ($key + "|bounds")))) {
             Remove-ItemProperty HKCU:\Software\WindowMaximizer -Name $name -ErrorAction SilentlyContinue
+            Remove-ItemProperty HKCU:\Software\WindowMaximizer -Name ($name + ":seen") -ErrorAction SilentlyContinue
         }
     }
 }
@@ -106,7 +107,13 @@ function Test-Cycle([string]$name, [scriptblock]$open, [string]$title, [string]$
         # programmatic restore can look like an app self-demote.
         Start-Sleep -Seconds 3
         [void][WMP]::ShowWindow($h, 1)
-        Start-Sleep -Seconds 2
+        # Let Explorer commit the restore before the app's next placement pass;
+        # without the short gap the close can race the transition animation.
+        Start-Sleep -Milliseconds 300
+        [void](Get-State $h)
+        # Wait past MaximizeHistoryMs so a late max reading cannot decide this
+        # close as maximized; the point here is the record, not animation timing.
+        Start-Sleep -Seconds 4
         Close-Title $title
         Start-Sleep -Seconds 4
 
@@ -130,7 +137,14 @@ if (-not $SkipLuaTools) {
     $lua = Join-Path $env:LOCALAPPDATA "LuaTools\current\LuaTools.exe"
     $luaRunning = @(Get-Process LuaTools -ErrorAction SilentlyContinue).Count -gt 0
     if ((Test-Path $lua) -and -not $luaRunning) {
-        Test-Cycle "LuaTools" { Start-Process $lua } "LuaTools" "LuaTools.exe" $lua "HwndWrapper[LuaTools;]"
+        try {
+            Test-Cycle "LuaTools" { Start-Process $lua } "LuaTools" "LuaTools.exe" $lua "HwndWrapper[LuaTools;]"
+        }
+        finally {
+            # LuaTools hides on close instead of exiting. Remove only the
+            # process this test started; the pre-run check proved none existed.
+            Get-Process LuaTools -ErrorAction SilentlyContinue | Stop-Process -Force
+        }
     }
     else {
         "SKIP LuaTools (not installed or already running)"

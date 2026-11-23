@@ -2,6 +2,7 @@ using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Security.Principal;
@@ -20,9 +21,10 @@ using Microsoft.Win32;
 // The app always runs elevated (requireAdministrator in app.manifest).
 //
 // State is stored per window "key" in HKCU\Software\WindowMaximizer.
-// A window's key is "<exe>|<class>" (plus "|<title>" for UWP frame windows,
-// which share exe/class across apps, and Explorer windows, which share
-// exe/class across folders - the title is what separates them).
+// A window's key is "<exe>|<pathHash>|<class>" (plus "|<title>" for UWP frame
+// windows, which share exe/class across apps, and Explorer windows, which share
+// exe/class across folders - the title is what separates them). The path hash
+// keeps two same-named programs in different folders apart.
 //
 // NOTE: window text is read with SendMessageTimeout(SMTO_ABORTIFHUNG) and
 // only for UWP frame and Explorer windows, because plain GetWindowText blocks
@@ -408,6 +410,10 @@ internal static class Program
                 Default = 250, Min = 10, Max = 5000, Step = 50,
                 Hint = "How long to wait for Explorer's shell location before using its title.",
                 OffHint = "Skip the fast folder lookup; wait for the folder title." },
+            new() { Name = "ShellLookupRetryMs", Label = "Explorer lookup retry", Group = "Timeouts (milliseconds)",
+                Default = 30000, Min = 1000, Max = 300000, Step = 1000,
+                Hint = "Delay before retrying after two timed-out Explorer lookups.",
+                OffHint = "Stay on the folder-title path until restart." },
             new() { Name = "OpenReassertMs", Label = "Open re-assert window", Group = "Window state (milliseconds)",
                 Default = 2000, Min = 0, Max = 20000, Step = 100,
                 Hint = "How long after an automatic open restore an app self-demote is put back.",
@@ -471,6 +477,7 @@ internal static class Program
         public static int CandidateFallbackMs => Get("CandidateFallbackMs");
         public static int RestoreRetryMs => IsEnabled("RestoreRetryMs") ? Get("RestoreRetryMs") : 0;
         public static int ShellLookupMs => IsEnabled("ShellLookupMs") ? Get("ShellLookupMs") : 0;
+        public static int ShellLookupRetryMs => IsEnabled("ShellLookupRetryMs") ? Get("ShellLookupRetryMs") : 0;
         public static int OpenReassertMs => IsEnabled("OpenReassertMs") ? Get("OpenReassertMs") : 0;
         public static int UserRestoreMs => IsEnabled("UserRestoreMs") ? Get("UserRestoreMs") : 0;
         public static int TeardownGraceMs => IsEnabled("TeardownGraceMs") ? Get("TeardownGraceMs") : 0;
@@ -791,6 +798,7 @@ internal static class Program
     private static IntPtr _keyboardHook;
     private static LowLevelKeyboardProc? _keyboardProc; // kept alive: the OS holds a reference to it
     private static long _userRestoreAt;             // caption/taskbar restore click
+    private static long _userRestoreHwnd;           // 0 = taskbar-wide, else target window
     private static volatile bool _displayChanged;   // set by WM_DISPLAYCHANGE on the message pump
     private static volatile bool _fullPassRequested; // show/hide/close: needs a snapshot even with polls off
     // Last placement each window was seen with, captured by the WinEvent callback.
@@ -798,7 +806,7 @@ internal static class Program
     // LOCATIONCHANGE), so a maximize followed by a close before the next poll used
     // to be invisible to the close record and was remembered as "closed normal".
     // Written on the message-pump thread, read on the watcher thread.
-    private static readonly ConcurrentDictionary<IntPtr, (bool Maximized, DateTime At)> ObservedPlacement = new();
+    private static readonly ConcurrentDictionary<IntPtr, (bool Maximized, RECT NormalBounds, DateTime At)> ObservedPlacement = new();
     private static uint _wmTaskbarCreated;
     private static Form? _hiddenForm;
     private static TaskbarNativeWindow? _msgWindow;
@@ -861,7 +869,16 @@ internal static class Program
 
         // Self-heal a stale scheduled task left from before the power-settings fix
         // (StopIfGoingOnBatteries=true kills the task-launched instance on sleep/wake).
-        try { EnsureAutoStartTaskHealthy(); } catch (Exception ex) { Log("task heal check failed: " + ex.Message); }
+        // schtasks can be slow under endpoint software; never block startup on it.
+        _ = Task.Run(() =>
+        {
+            try { EnsureAutoStartTaskHealthy(); }
+            catch (Exception ex) { Log("task heal check failed: " + ex.Message); }
+            bool on;
+            try { on = IsAutoStartEnabled(); } catch { on = false; }
+            SetAutoStartKnown(on);
+        });
+        _ = Task.Run(() => PruneRegistry(TimeSpan.FromDays(90)));
 
         // Register for TaskbarCreated (Explorer restart) so the tray icon is
         // recreated instead of silently vanishing while the process keeps running.
@@ -962,12 +979,34 @@ internal static class Program
         if (Timing.ShellLookupMs > 0)
             StartShellLookupWorker(); // warm Shell.Application off the watcher thread
         StartShortcutSyncWorker();
-        Log($"started (autostart={(IsAutoStartEnabled() ? "on" : "off")}, elevated={IsElevated()})");
+        Log($"started (autostart={(_autoStartKnown < 0 ? "checking" : _autoStartKnown == 1 ? "on" : "off")}, elevated={IsElevated()})");
         Application.Run(new ApplicationContext());
         return 0;
     }
 
     // ---- Tray menu ----
+
+    private static int _autoStartKnown = -1; // -1 unknown, 1 on, 0 off
+    private static bool _autoStartApplying; // programmatic checkmark, not a user click
+    private static ToolStripMenuItem? _autoStartItem;
+
+    private static void SetAutoStartKnown(bool on)
+    {
+        _autoStartKnown = on ? 1 : 0;
+        var item = _autoStartItem;
+        if (item == null || item.IsDisposed || _hiddenForm == null) return;
+        try
+        {
+            _hiddenForm.BeginInvoke(new Action(() =>
+            {
+                if (item.IsDisposed) return;
+                _autoStartApplying = true;
+                try { item.Checked = on; } finally { _autoStartApplying = false; }
+                item.Enabled = true;
+            }));
+        }
+        catch { }
+    }
 
     private static ContextMenuStrip BuildMenu()
     {
@@ -975,13 +1014,15 @@ internal static class Program
         var startItem = new ToolStripMenuItem("Start with Windows (elevated)")
         {
             CheckOnClick = true,
-            Checked = IsAutoStartEnabled(),
+            Checked = _autoStartKnown == 1,
+            Enabled = _autoStartKnown >= 0,
             ToolTipText = "Runs at sign-in as administrator via a scheduled task (no UAC prompt)",
         };
+        _autoStartItem = startItem;
         bool reverting = false;
         startItem.CheckedChanged += (_, _) =>
         {
-            if (reverting) return;
+            if (reverting || _autoStartApplying) return;
             bool want = startItem.Checked;
             startItem.Enabled = false;
             void Finish(bool ok)
@@ -989,6 +1030,7 @@ internal static class Program
                 if (startItem.IsDisposed) return;
                 reverting = true;
                 if (!ok) startItem.Checked = !want; // failed; undo the checkmark
+                else _autoStartKnown = want ? 1 : 0;
                 reverting = false;
                 startItem.Enabled = true;
                 Log(ok ? $"autostart -> {(want ? "on" : "off")}" : "autostart toggle failed");
@@ -1071,7 +1113,7 @@ internal static class Program
             if (!GetWindowPlacement(hwnd, ref wp)) return;
             bool maximized = wp.showCmd == SW_SHOWMAXIMIZED
                 || (wp.showCmd == SW_SHOWMINIMIZED && (wp.flags & WPF_RESTORETOMAXIMIZED) != 0);
-            ObservedPlacement[hwnd] = (maximized, DateTime.Now);
+            ObservedPlacement[hwnd] = (maximized, wp.rcNormalPosition, DateTime.Now);
         }
         catch { }
     }
@@ -1361,6 +1403,42 @@ internal static class Program
         return sb.ToString();
     }
 
+    private static void MarkUserRestore(IntPtr hwnd)
+    {
+        Interlocked.Exchange(ref _userRestoreHwnd, hwnd.ToInt64());
+        Interlocked.Exchange(ref _userRestoreAt, Environment.TickCount64);
+    }
+
+    private static bool WasUserRestore(IntPtr hwnd)
+    {
+        long at = Interlocked.Read(ref _userRestoreAt);
+        if (at == 0 || Environment.TickCount64 - at > Timing.UserRestoreMs)
+            return false;
+        long target = Interlocked.Read(ref _userRestoreHwnd);
+        return target == 0 || target == hwnd.ToInt64();
+    }
+
+    private static bool IsMaximizedWindow(IntPtr hwnd)
+    {
+        var placement = new WINDOWPLACEMENT { length = Marshal.SizeOf<WINDOWPLACEMENT>() };
+        return GetWindowPlacement(hwnd, ref placement)
+            && (placement.showCmd == SW_SHOWMAXIMIZED
+                || (placement.showCmd == SW_SHOWMINIMIZED
+                    && (placement.flags & WPF_RESTORETOMAXIMIZED) != 0));
+    }
+
+    private static bool IsRestoreButtonPoint(IntPtr hwnd, Point p)
+    {
+        if (!GetWindowRect(hwnd, out var r)) return false;
+        int caption = SystemInformation.CaptionHeight + 8;
+        if (p.Y < r.top || p.Y > r.top + caption) return false;
+        int button = SystemInformation.CaptionButtonSize.Width;
+        if (button <= 0) button = 30;
+        // Minimize, maximize/restore, close: the restore button is in the
+        // right-hand strip, but not the close button itself.
+        return p.X >= r.right - button * 3 && p.X <= r.right - button;
+    }
+
     private static IntPtr MouseHookProc(int nCode, IntPtr wParam, IntPtr lParam)
     {
         try
@@ -1374,14 +1452,25 @@ internal static class Program
                 {
                     var fg = GetForegroundWindow();
                     string cls = ClassAt(pt);
-                    if ((fg != IntPtr.Zero && IsCaptionPoint(fg, pt)) || cls == "#32768")
-                        Interlocked.Exchange(ref _userRestoreAt, Environment.TickCount64);
+                    bool caption = fg != IntPtr.Zero && IsCaptionPoint(fg, pt);
+                    // Only a real restore gesture gets a stamp. A plain caption
+                    // click (drag) must not turn a maximized close into normal.
+                    if (fg != IntPtr.Zero && IsMaximizedWindow(fg)
+                        && (caption && (msg == WM_LBUTTONDBLCLK
+                            || IsRestoreButtonPoint(fg, pt) || cls == "#32768")))
+                        MarkUserRestore(fg);
                 }
                 else if (msg == WM_RBUTTONDOWN)
                 {
+                    var fg = GetForegroundWindow();
                     string cls = ClassAt(pt);
-                    if (cls == "Shell_TrayWnd" || cls == "Shell_SecondaryTrayWnd" || cls == "#32768")
-                        Interlocked.Exchange(ref _userRestoreAt, Environment.TickCount64);
+                    if ((fg != IntPtr.Zero && cls == "Shell_TrayWnd")
+                        || cls == "Shell_SecondaryTrayWnd")
+                        MarkUserRestore(IntPtr.Zero); // taskbar hit: target unknown
+                    else if (fg != IntPtr.Zero && cls == "#32768" && IsMaximizedWindow(fg))
+                        MarkUserRestore(fg);
+                    else if (fg != IntPtr.Zero && IsCaptionPoint(fg, pt) && IsMaximizedWindow(fg))
+                        MarkUserRestore(fg); // title-bar menu has Restore
                 }
             }
         }
@@ -1418,7 +1507,7 @@ internal static class Program
                     // system menu, whose Restore item is reachable by keyboard.
                     if ((info.vkCode == VK_DOWN && winDown)
                         || (info.vkCode == VK_SPACE && altDown))
-                        Interlocked.Exchange(ref _userRestoreAt, Environment.TickCount64);
+                        MarkUserRestore(GetForegroundWindow());
                 }
             }
         }
@@ -1639,6 +1728,8 @@ internal static class Program
         catch { }
     }
 
+    private static readonly ConditionalWeakTable<ToolStripDropDown, object> PendingChrome = new();
+
     private static void ApplyFluentChrome(ToolStripDropDown dropDown, bool dark)
     {
         void Apply()
@@ -1668,14 +1759,15 @@ internal static class Program
         {
             if (dropDown.IsHandleCreated)
                 Apply();
-            else
+            else if (PendingChrome.TryAdd(dropDown, new object()))
             {
                 void Handler(object? s, EventArgs e)
                 {
                     try { dropDown.HandleCreated -= Handler; } catch { }
-                    Apply();
+                    PendingChrome.Remove(dropDown);
+                    // Re-enter with the current theme; the handle now exists.
+                    ApplyFluentChrome(dropDown, IsDarkEffective());
                 }
-                dropDown.HandleCreated -= Handler;
                 dropDown.HandleCreated += Handler;
             }
         }
@@ -2150,6 +2242,10 @@ internal static class Program
         // teardown animation, so "last visible state" can lie. Remember when each window
         // was last seen maximized and treat a close within this window as maximized.
         var lastMaximizedAt = new Dictionary<IntPtr, DateTime>();
+        // A window that has been maximized at least once since it opened. The
+        // restore retry must stop even if the later fast pass misses the max
+        // (for example, the user restores it immediately after opening).
+        var everMaximized = new HashSet<IntPtr>();
         // Per window: its last observed state and when it last TRANSITIONED to
         // that state. The window whose state changed most recently is the one
         // the user last touched, so it decides the app's close state (Win11
@@ -2357,6 +2453,7 @@ internal static class Program
                         // un-maximize. ponytail: 0.65s sustained rule; a blip that returns to max is cancelled.
                         if (maximizedNow)
                         {
+                            everMaximized.Add(hwnd);
                             unMaximizedSince.Remove(hwnd);
                             lastStateAt[hwnd] = (true, DateTime.Now);
                         }
@@ -2465,8 +2562,15 @@ internal static class Program
                         // though no pass observed it: record it as maximized instead of
                         // falling back to the stale "normal" reading below.
                         bool observedMax = false;
+                        RECT observedBounds = default;
+                        bool observedHasBounds = false;
                         if (ObservedPlacement.TryRemove(hwnd, out var obs))
                         {
+                            if (!obs.Maximized && IsValidNormalRect(obs.NormalBounds))
+                            {
+                                observedBounds = obs.NormalBounds;
+                                observedHasBounds = true;
+                            }
                             if (obs.Maximized
                                 && DateTime.Now - obs.At <= maximizeHistory
                                 && (!lastStateAt.TryGetValue(hwnd, out var stObs) || obs.At >= stObs.At))
@@ -2485,21 +2589,28 @@ internal static class Program
                                 changeAt = obs.At;
                             }
                         }
+                        // A stamped restore click is authoritative unless a fresh max
+                        // event says the window was put back. Without this, a restore
+                        // followed by a quick close would keep the previous max snapshot.
+                        if (!observedMax && WasUserRestore(hwnd))
+                            wasMaximized = false;
                         // A maximized window that has been continuously non-maximized up to
                         // the moment of close (past teardownGrace) really is un-maximized; a
                         // brief blip that returned to max left no sustained entry and is
                         // ignored, so it still restores maximized next time.
-                        if (!observedMax && unMaximizedSince.TryGetValue(hwnd, out var um) && DateTime.Now - um > teardownGrace)
+                        else if (!observedMax && unMaximizedSince.TryGetValue(hwnd, out var um) && DateTime.Now - um > teardownGrace)
                             wasMaximized = false;
                         // Last seen normal but recently maximized: only trust the
                         // maximize if the final normal state is brief (UWP close
                         // animation reverts for ~0.5s); a deliberate un-maximize
                         // keeps the window normal longer and is a normal close.
-                        else if (!wasMaximized && lastMaximizedAt.TryGetValue(hwnd, out var lastMax)
+                        else if (!WasUserRestore(hwnd)
+                            && !wasMaximized && lastMaximizedAt.TryGetValue(hwnd, out var lastMax)
                             && DateTime.Now - lastMax <= maximizeHistory
                             && DateTime.Now - changeAt <= teardownGrace)
                             wasMaximized = true;
                         lastMaximizedAt.Remove(hwnd);
+                        everMaximized.Remove(hwnd);
                         lastStateAt.Remove(hwnd);
                         intendedMaximized.Remove(hwnd);
                         lastShowCmd.Remove(hwnd);
@@ -2517,7 +2628,9 @@ internal static class Program
                         bool stagedHasBounds = false;
                         if (!wasMaximized)
                         {
-                            if (lastNormalBounds.TryGetValue(hwnd, out var fresh) && IsValidNormalRect(fresh))
+                            if (observedHasBounds)
+                            { stagedBounds = observedBounds; stagedHasBounds = true; }
+                            else if (lastNormalBounds.TryGetValue(hwnd, out var fresh) && IsValidNormalRect(fresh))
                             { stagedBounds = fresh; stagedHasBounds = true; }
                             else if (IsValidNormalRect(info.NormalBounds))
                             { stagedBounds = info.NormalBounds; stagedHasBounds = true; }
@@ -2573,6 +2686,7 @@ internal static class Program
                         lastNormalBounds[hwnd] = info.NormalBounds;
                     if (info.Maximized)
                     {
+                        everMaximized.Add(hwnd);
                         if (!previous.ContainsKey(hwnd))
                             openRestoreAt[hwnd] = DateTime.Now; // opened maximized by itself
                         lastMaximizedAt[hwnd] = DateTime.Now;
@@ -2686,7 +2800,7 @@ internal static class Program
                         }
                         // If it was maximized at any point since opening (the user may
                         // have since un-maximized it), the restore already worked: stop.
-                        if (lastMaximizedAt.ContainsKey(hwnd))
+                        if (lastMaximizedAt.ContainsKey(hwnd) || everMaximized.Contains(hwnd))
                         {
                             restoreUntil.Remove(info.Key);
                             continue;
@@ -2723,6 +2837,7 @@ internal static class Program
                     // yet, cloak at show, dropped event) and would otherwise leave
                     // the window normal forever despite the record saying maximized.
                     else if (!arrangedWindows.Contains(hwnd)
+                        && !WasUserRestore(hwnd)
                         && (!previous.ContainsKey(hwnd)
                             || (previous.TryGetValue(hwnd, out var prevNew) && prevNew.Pid != info.Pid)
                             || IsExplorerTitleSettle(hwnd, info.Exe, info.Class, info.BaseKey)
@@ -2778,6 +2893,9 @@ internal static class Program
                 foreach (var h in boundsRestored.ToList())
                     if (!current.ContainsKey(h))
                         boundsRestored.Remove(h);
+                foreach (var h in everMaximized.ToList())
+                    if (!current.ContainsKey(h))
+                        everMaximized.Remove(h);
                 foreach (var h in closedAt.Keys.ToList())
                     if (DateTime.Now - closedAt[h] > reopenGrace)
                         closedAt.Remove(h);
@@ -2893,8 +3011,7 @@ internal static class Program
             if (!openRestoreAt.TryGetValue(hwnd, out var openedAt)
                 || DateTime.Now - openedAt > reAssertGrace)
                 return false;
-            long clicked = Interlocked.Read(ref _userRestoreAt);
-            if (clicked != 0 && Environment.TickCount64 - clicked <= Timing.UserRestoreMs)
+            if (WasUserRestore(hwnd))
                 return false; // the user's caption/taskbar restore, not the app's startup demote
             lastMaxAssert[hwnd] = DateTime.Now;
             unMaximizedSince.Remove(hwnd);
@@ -2914,9 +3031,9 @@ internal static class Program
                 if (kv.Key != hwnd && kv.Value.Pid == pid)
                     return multi > 0 ? multi : baseMs; // mid-transition
             }
-            // A disabled multi-window delay falls back to the base delay; it must
-            // not silently disable the lone-window settle too.
-            return multi > 0 ? Math.Min(baseMs, multi) : baseMs;
+            // A lone window always gets the single-window value. A disabled
+            // base falls back to the multi value rather than disabling settle.
+            return baseMs > 0 ? baseMs : multi;
         }
 
         // Fast-path restore for a window that just appeared (see the queue drain at
@@ -2982,6 +3099,8 @@ internal static class Program
                 }
 
                 var exe = GetProcessName(pid, out var exePath);
+                if (exe.Equals("unknown.exe", StringComparison.OrdinalIgnoreCase))
+                    return false;
                 var title = GetWindowTextSafe(hwnd);
                 // Explorer shows generic "File Explorer" first, then the folder name
                 // (~300-500ms, Explorer internal). For a generic/empty title use the
@@ -3046,6 +3165,8 @@ internal static class Program
                 if (title.Length == 0)
                     return true;
                 var baseKey = BuildBaseKey(exe, cls, title, exePath);
+                if (WasUserRestore(hwnd))
+                    return false;
                 if (!IsRestoreCandidate(hwnd, pid, baseKey, exe, cls))
                     return false;
                 var winInfo = new WinInfo
@@ -3260,6 +3381,10 @@ internal static class Program
                 {
                     exe = GetProcessName(pid, out exePath);
                 }
+                // A protected process gives no path. Sharing one "unknown.exe"
+                // key would merge unrelated windows, so leave it untracked.
+                if (exe.Equals("unknown.exe", StringComparison.OrdinalIgnoreCase))
+                    return true;
                 var title = GetWindowTextSafe(hwnd);
                 // A transient empty title read (SendMessageTimeout timing out on a busy
                 // thread) must not collapse the window onto the shared exe|class key: that
@@ -3385,6 +3510,45 @@ internal static class Program
         return Convert.ToHexString(SHA1.HashData(Encoding.UTF8.GetBytes(key))).ToLowerInvariant();
     }
 
+    // Companion value: "<target-name>:seen" holds the last write time as a
+    // QWORD. It gives every record an age without changing its key or value.
+    private const string SeenSuffix = ":seen";
+    private static string SeenValueName(string valueName) => valueName + SeenSuffix;
+
+    private static void MarkSeen(RegistryKey reg, string valueName)
+    {
+        reg.SetValue(SeenValueName(valueName), DateTimeOffset.UtcNow.ToUnixTimeSeconds(),
+            RegistryValueKind.QWord);
+    }
+
+    // Drop state and bounds that have not been touched in a long time. This keeps
+    // browser tabs and one-off programs from growing HKCU forever. Old records
+    // without a :seen value are left alone; they get one on their next write.
+    private static void PruneRegistry(TimeSpan retention)
+    {
+        try
+        {
+            using var reg = Registry.CurrentUser.OpenSubKey(RegRoot, writable: true);
+            if (reg == null) return;
+            long cutoff = DateTimeOffset.UtcNow.ToUnixTimeSeconds() - (long)retention.TotalSeconds;
+            int removed = 0;
+            foreach (string name in reg.GetValueNames())
+            {
+                if (!name.EndsWith(SeenSuffix, StringComparison.Ordinal)) continue;
+                if (reg.GetValue(name) is not long seen || seen >= cutoff) continue;
+                string target = name[..^SeenSuffix.Length];
+                reg.DeleteValue(target, false);
+                reg.DeleteValue(name, false);
+                removed++;
+            }
+            if (removed > 0) Log($"pruned {removed} old window record(s)");
+        }
+        catch (Exception ex)
+        {
+            Log("state prune failed: " + ex.Message);
+        }
+    }
+
     // Cached read handle: RecordState runs on every restore check (hot while a
     // window title settles), and OpenSubKey per call was the hot path. Opened
     // lazily on first read; the app is RegRoot's only writer and never deletes
@@ -3409,13 +3573,19 @@ internal static class Program
             if (reg.GetValue(name) is int) return; // this path already has its own record
             if (reg.GetValue(oldName) is not int state) return;
             reg.SetValue(name, state, RegistryValueKind.DWord);
+            MarkSeen(reg, name);
             string boundsName = BoundsValueName(key);
             string oldBoundsName = BoundsValueName(legacyKey);
             if (reg.GetValue(boundsName) is not string
                 && reg.GetValue(oldBoundsName) is string bounds)
+            {
                 reg.SetValue(boundsName, bounds, RegistryValueKind.String);
+                MarkSeen(reg, boundsName);
+            }
             reg.DeleteValue(oldName, false);
+            reg.DeleteValue(SeenValueName(oldName), false);
             reg.DeleteValue(oldBoundsName, false);
+            reg.DeleteValue(SeenValueName(oldBoundsName), false);
             Log($"migrated {key} from legacy {legacyKey}");
         }
         catch (Exception ex)
@@ -3463,13 +3633,32 @@ internal static class Program
         return RecordState(key, legacyKey) == 1;
     }
 
+    // A path-aware key carries the path hash in the second segment:
+    // exe|pathHash|class|title. Old path-free keys have no hash, so they keep
+    // the old name-only behavior.
+    internal static (string Exe, string? PathHash) ShortcutScope(string key)
+    {
+        int first = key.IndexOf('|');
+        if (first < 0) return (key, null);
+        int second = key.IndexOf('|', first + 1);
+        if (second < 0) return (key[..first], null);
+        string hash = key[(first + 1)..second];
+        bool isHash = hash.Length == 12 && hash.All(c =>
+            (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'));
+        return (key[..first], isHash ? hash : null);
+    }
+
     private static bool HasLiveWindowFor(string key, Dictionary<IntPtr, WinInfo> current)
     {
-        int sep = key.IndexOf('|');
-        string exe = sep < 0 ? key : key[..sep];
+        var (exe, pathHash) = ShortcutScope(key);
         foreach (var kv in current)
-            if (string.Equals(kv.Value.Exe, exe, StringComparison.OrdinalIgnoreCase))
+        {
+            if (!string.Equals(kv.Value.Exe, exe, StringComparison.OrdinalIgnoreCase))
+                continue;
+            if (pathHash == null
+                || string.Equals(PathHash(kv.Value.ExePath), pathHash, StringComparison.Ordinal))
                 return true;
+        }
         return false;
     }
 
@@ -3478,7 +3667,9 @@ internal static class Program
         try
         {
             using var keyHandle = Registry.CurrentUser.CreateSubKey(RegRoot);
-            keyHandle.SetValue(RegValueName(key), maximized ? 1 : 0, RegistryValueKind.DWord);
+            string stateName = RegValueName(key);
+            keyHandle.SetValue(stateName, maximized ? 1 : 0, RegistryValueKind.DWord);
+            MarkSeen(keyHandle, stateName);
             Log($"closed {key} ({(maximized ? "maximized" : "normal")})");
             // A shortcut is per app, not per window. Changing it while another
             // window of the same app is still open would make that window's next
@@ -3504,7 +3695,9 @@ internal static class Program
         try
         {
             using var keyHandle = Registry.CurrentUser.CreateSubKey(RegRoot);
-            keyHandle.SetValue(RegValueName(key), maximized ? 1 : 0, RegistryValueKind.DWord);
+            string stateName = RegValueName(key);
+            keyHandle.SetValue(stateName, maximized ? 1 : 0, RegistryValueKind.DWord);
+            MarkSeen(keyHandle, stateName);
         }
         catch (Exception ex)
         {
@@ -3518,8 +3711,10 @@ internal static class Program
         try
         {
             using var keyHandle = Registry.CurrentUser.CreateSubKey(RegRoot);
-            keyHandle.SetValue(BoundsValueName(key), $"{rc.left},{rc.top},{rc.right},{rc.bottom}",
+            string boundsName = BoundsValueName(key);
+            keyHandle.SetValue(boundsName, $"{rc.left},{rc.top},{rc.right},{rc.bottom}",
                 RegistryValueKind.String);
+            MarkSeen(keyHandle, boundsName);
         }
         catch (Exception ex)
         {
@@ -3536,7 +3731,9 @@ internal static class Program
         try
         {
             using var keyHandle = Registry.CurrentUser.CreateSubKey(RegRoot);
-            keyHandle.SetValue(BoundsValueName(key), $"{rc.left},{rc.top},{rc.right},{rc.bottom}", RegistryValueKind.String);
+            string boundsName = BoundsValueName(key);
+            keyHandle.SetValue(boundsName, $"{rc.left},{rc.top},{rc.right},{rc.bottom}", RegistryValueKind.String);
+            MarkSeen(keyHandle, boundsName);
             Log($"closed {key} bounds {rc.left},{rc.top},{rc.right},{rc.bottom} (normal)");
         }
         catch (Exception ex)
@@ -3629,6 +3826,7 @@ internal static class Program
     private static Thread? _shellLookupThread;
     private static int _shellLookupStuck;
     private static int _shellLookupTimeouts;
+    private static long _shellLookupRetryAt;
 
     private static void StartShellLookupWorker()
     {
@@ -3689,7 +3887,15 @@ internal static class Program
     private static string? RequestExplorerFolderTitle(IntPtr hwnd)
     {
         int timeout = Timing.ShellLookupMs;
-        if (timeout <= 0 || Volatile.Read(ref _shellLookupStuck) != 0) return null;
+        if (timeout <= 0) return null;
+        long now = Environment.TickCount64;
+        if (Volatile.Read(ref _shellLookupStuck) != 0)
+        {
+            int retry = Timing.ShellLookupRetryMs;
+            if (retry <= 0 || now < Interlocked.Read(ref _shellLookupRetryAt)) return null;
+            Interlocked.Exchange(ref _shellLookupStuck, 0);
+            Interlocked.Exchange(ref _shellLookupTimeouts, 0);
+        }
         StartShellLookupWorker();
         var request = new ShellLookupRequest { Hwnd = hwnd };
         if (!ShellLookupQueue.TryAdd(request)) return null;
@@ -3700,11 +3906,19 @@ internal static class Program
         }
         int failed = Interlocked.Increment(ref _shellLookupTimeouts);
         if (failed >= 2 && Interlocked.Exchange(ref _shellLookupStuck, 1) == 0)
-            Log($"explorer lookup timed out twice; fast folder lookup disabled (last wait {timeout} ms)");
+        {
+            int retry = Timing.ShellLookupRetryMs;
+            Interlocked.Exchange(ref _shellLookupRetryAt, retry > 0 ? now + retry : long.MaxValue);
+            Log(retry > 0
+                ? $"explorer lookup timed out twice; retrying in {retry} ms"
+                : $"explorer lookup timed out twice; fast folder lookup disabled until restart (last wait {timeout} ms)");
+        }
         return null;
     }
 
-    private static readonly BlockingCollection<(string Key, bool Maximized)> ShortcutSyncQueue = new();
+    // Bounded: a hung shell scan must not turn every close into unbounded
+    // memory. Dropped updates are re-sent on the next close of that app.
+    private static readonly BlockingCollection<(string Key, bool Maximized)> ShortcutSyncQueue = new(256);
     private static Thread? _shortcutSyncThread;
 
     private static void StartShortcutSyncWorker()
@@ -3724,16 +3938,19 @@ internal static class Program
     }
 
     private static readonly object LnkLock = new();
-    // exe name -> shortcut path, or null once scanned and not found (so a
-    // shortcut-less app costs one directory scan ever, not one per close).
-    private static readonly Dictionary<string, string?> LnkForExe = new(StringComparer.OrdinalIgnoreCase);
+    // scope (exe plus path hash when available) -> shortcut path. A miss is
+    // retried after a few minutes so a newly created shortcut starts working
+    // without restarting the tray. The path scope stops two same-named programs
+    // from sharing one shortcut.
+    private static readonly Dictionary<string, (string? Path, DateTime At)> LnkForExe = new(StringComparer.OrdinalIgnoreCase);
 
     private static void SyncShortcutRunState(string key, bool maximized)
     {
         try
         {
             var parts = key.Split('|');
-            var exe = parts[0];
+            var (exe, pathHash) = ShortcutScope(key);
+            string scope = exe + "|" + (pathHash ?? "");
             // Hosts that carry other apps' windows: their "shortcut" isn't the app's.
             if (exe.Equals(UwpFrameExe, StringComparison.OrdinalIgnoreCase)
                 || exe.Equals("explorer.exe", StringComparison.OrdinalIgnoreCase))
@@ -3747,8 +3964,15 @@ internal static class Program
             string? lnk;
             lock (LnkLock)
             {
-                if (!LnkForExe.TryGetValue(exe, out lnk))
-                    LnkForExe[exe] = lnk = FindShortcutForExe(exe);
+                bool stale = !LnkForExe.TryGetValue(scope, out var cached)
+                    || (cached.Path == null && DateTime.UtcNow - cached.At > TimeSpan.FromMinutes(5));
+                if (stale)
+                {
+                    lnk = FindShortcutForExe(exe, pathHash);
+                    LnkForExe[scope] = (lnk, DateTime.UtcNow);
+                }
+                else
+                    lnk = cached.Path;
             }
             if (lnk == null) return;
 
@@ -3767,7 +3991,7 @@ internal static class Program
         }
     }
 
-    private static string? FindShortcutForExe(string exe)
+    private static string? FindShortcutForExe(string exe, string? pathHash)
     {
         string? match = null;
         string? matchTarget = null;
@@ -3783,6 +4007,11 @@ internal static class Program
                         continue;
                     string full;
                     try { full = Path.GetFullPath(target); } catch { full = target; }
+                    // Path-aware state must not make a name-only shortcut
+                    // lookup edit a different program that shares the exe name.
+                    if (pathHash != null
+                        && !string.Equals(PathHash(full), pathHash, StringComparison.Ordinal))
+                        continue;
                     if (match == null)
                     {
                         match = lnk;

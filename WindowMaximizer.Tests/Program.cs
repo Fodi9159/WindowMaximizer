@@ -20,6 +20,20 @@ internal static class TestProgram
 
     private static int Main()
     {
+        // The test project references the built DLL instead of rebuilding the
+        // tray exe, so make a stale build visible instead of passing silently.
+        string repo = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory,
+            "..", "..", "..", ".."));
+        string source = Path.Combine(repo, "WindowMaximizer", "Program.cs");
+        string dll = Path.Combine(repo, "WindowMaximizer", "bin", "Release",
+            "net10.0-windows", "WindowMaximizer.dll");
+        if (File.Exists(source) && File.Exists(dll)
+            && File.GetLastWriteTimeUtc(source) > File.GetLastWriteTimeUtc(dll))
+        {
+            Console.WriteLine("FAIL WindowMaximizer.dll is older than Program.cs; build it first.");
+            return 1;
+        }
+
         const string wpf = "HwndWrapper[LuaTools;;0123abcd-1234-5678-9abc-def012345678]";
         Equal(Program.StableClass(wpf), "HwndWrapper[LuaTools;]", "WPF per-launch GUID is stripped");
         Equal(Program.StableClass("Notepad"), "Notepad", "ordinary class is unchanged");
@@ -38,6 +52,13 @@ internal static class TestProgram
         Equal(Program.PathHash(@"C:\Apps\A\app.exe"), Program.PathHash(@"c:\apps\a\APP.EXE"),
             "path hash ignores case");
         Equal(Program.PathHash(@"C:\Apps\A\app.exe").Length, 12, "path hash is short");
+
+        var pathScope = Program.ShortcutScope("app.exe|0123456789ab|Class|Title");
+        Equal(pathScope.Exe, "app.exe", "shortcut scope keeps the exe");
+        Equal(pathScope.PathHash, "0123456789ab", "shortcut scope reads the path hash");
+        var legacyScope = Program.ShortcutScope("app.exe|Class|Title");
+        Equal(legacyScope.Exe, "app.exe", "legacy shortcut scope keeps the exe");
+        Check(legacyScope.PathHash == null, "legacy shortcut scope has no path hash");
 
         LegacyMigrationCheck();
         LegacyMigrationKeepsNewerRecord();
