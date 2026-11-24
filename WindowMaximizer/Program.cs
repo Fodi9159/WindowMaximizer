@@ -3132,13 +3132,9 @@ internal static partial class Program
                     return false; // user snapped/moved it: never re-run open-restore
                 if (!IsWindowVisible(hwnd))
                     return true; // not visible yet: keep watching
-                if (GetWindow(hwnd, GW_OWNER) != IntPtr.Zero) return false;       // owned window (dialog, popup)
-                if ((GetWindowLong(hwnd, GWL_EXSTYLE) & WS_EX_TOOLWINDOW) != 0) return false;
-                if (DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, out int cloaked, sizeof(int)) == 0 && cloaked != 0)
-                    return true; // cloaked at show is transient (tray pop-out, animation): keep watching
+                if (!IsTrackableWindow(hwnd)) return false; // owned dialog, tool window, ignored class
 
                 var cls = GetText(hwnd, GetClassName);
-                if (cls.Length == 0 || IgnoredClasses.Contains(cls)) return false;
                 // Window possibly still being built: keep watching, write nothing yet.
                 // The clock starts at the first visible sighting, not when the window
                 // was queued: apps create their native windows hidden and show them
@@ -3391,6 +3387,19 @@ internal static partial class Program
         return idx;
     }
 
+    // Shared trackable predicate: used by both Snapshot and TryRestoreNow so the
+    // filter (owned dialogs, tool windows, hidden/cloaked, tray/explorer roots)
+    // stays identical in the two paths.
+    private static bool IsTrackableWindow(IntPtr hwnd)
+    {
+        if (GetWindow(hwnd, GW_OWNER) != IntPtr.Zero) return false;       // owned window (dialog, popup)
+        if ((GetWindowLong(hwnd, GWL_EXSTYLE) & WS_EX_TOOLWINDOW) != 0) return false;
+        if (DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, out int cloaked, sizeof(int)) == 0 && cloaked != 0)
+            return false;
+        var cls = GetText(hwnd, GetClassName);
+        return cls.Length > 0 && !IgnoredClasses.Contains(cls);
+    }
+
     private static Dictionary<IntPtr, WinInfo> Snapshot(Dictionary<IntPtr, WinInfo> previous,
         Dictionary<IntPtr, (string BaseKey, int Instance)> hwndInstance)
     {
@@ -3411,16 +3420,10 @@ internal static partial class Program
                     return true;
                 if (!IsWindowVisible(hwnd))
                     return true;
-                if (GetWindow(hwnd, GW_OWNER) != IntPtr.Zero) // owned window (dialog, popup)
-                    return true;
-                if ((GetWindowLong(hwnd, GWL_EXSTYLE) & WS_EX_TOOLWINDOW) != 0)
-                    return true;
-                if (DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, out int cloaked, sizeof(int)) == 0 && cloaked != 0)
-                    return true; // cloaked (e.g. minimized/suspended UWP app, virtual desktop)
+                if (!IsTrackableWindow(hwnd))
+                    return true; // owned dialog, tool window, cloaked UWP, ignored class
 
                 var cls = GetText(hwnd, GetClassName);
-                if (cls.Length == 0 || IgnoredClasses.Contains(cls))
-                    return true;
 
                 var placement = new WINDOWPLACEMENT { length = Marshal.SizeOf<WINDOWPLACEMENT>() };
                 bool maximized = false;
@@ -3664,20 +3667,23 @@ internal static partial class Program
     {
         string name = RegValueName(key);
         string? legacyName = legacyKey == null ? null : RegValueName(legacyKey);
-        int ReadFrom(RegistryKey? k)
-        {
-            if (k == null) return -1;
-            if (k.GetValue(name) is int v) return v;
-            return legacyName != null && k.GetValue(legacyName) is int lv ? lv : -1;
-        }
+        return ReadRegRecord(name, legacyName) is int i ? i : -1;
+    }
+
+    // Shared record reader for state and bounds: one open/cache/refresh path
+    // instead of two (RecordState used to duplicate the open logic that
+    // TryGetNormalBoundsCore repeats). Returns null when there is no record.
+    private static object? ReadRegRecord(string valueName, string? legacyName)
+    {
         try
         {
             if (_regRead == null)
             {
                 _regRead = Registry.CurrentUser.OpenSubKey(RegRoot);
-                if (_regRead == null) return -1; // no key yet: no records exist
+                if (_regRead == null) return null; // no key yet: no records exist
             }
-            return ReadFrom(_regRead);
+            if (_regRead.GetValue(valueName) is object v) return v;
+            return legacyName != null && _regRead.GetValue(legacyName) is object lv ? lv : null;
         }
         catch
         {
@@ -3687,10 +3693,13 @@ internal static partial class Program
             try
             {
                 using var fresh = Registry.CurrentUser.OpenSubKey(RegRoot);
-                return ReadFrom(fresh);
+                if (fresh?.GetValue(valueName) is object v2) return v2;
+                if (legacyName != null && fresh is not null && fresh.GetValue(legacyName) is object lv2)
+                    return lv2;
             }
-            catch { return -1; }
+            catch { }
         }
+        return null;
     }
 
     private static bool WasClosedMaximized(string key, string? legacyKey = null)
@@ -3830,27 +3839,7 @@ internal static partial class Program
         rc = default;
         try
         {
-            string? raw = null;
-            try
-            {
-                if (_regRead == null)
-                {
-                    _regRead = Registry.CurrentUser.OpenSubKey(RegRoot);
-                    if (_regRead == null) return false;
-                }
-                raw = _regRead.GetValue(valueName) as string;
-            }
-            catch
-            {
-                try { _regRead?.Dispose(); } catch { }
-                _regRead = null;
-                try
-                {
-                    using var fresh = Registry.CurrentUser.OpenSubKey(RegRoot);
-                    raw = fresh?.GetValue(valueName) as string;
-                }
-                catch { return false; }
-            }
+            string? raw = ReadRegRecord(valueName, null) as string;
             if (string.IsNullOrEmpty(raw))
                 return false;
             var parts = raw.Split(',');
