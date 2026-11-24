@@ -255,7 +255,10 @@ internal static partial class Program
         // regenerated for every window on every launch; strip it so the key is stable
         // across launches and "closed maximized" restores.
         // ponytail: only strips a 36-char hex GUID, other classes untouched.
-        public string BaseKey => BuildBaseKey(Exe, Class, Title, ExePath);
+        private string? _baseKey;
+        // Exe/Class/Title/ExePath are required and never change, so this is
+        // computed once per window instead of on every access in the hot loops.
+        public string BaseKey => _baseKey ??= BuildBaseKey(Exe, Class, Title, ExePath);
         // The old path-free key. Records written before path-aware keys still
         // work: reads fall back to this, then the first close writes the new key.
         public string LegacyBaseKey => BuildBaseKey(Exe, Class, Title);
