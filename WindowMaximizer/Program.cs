@@ -1202,27 +1202,35 @@ internal static class Program
     // watcher to re-maximize them against the new work area. Also handles
     // TaskbarCreated (Explorer restart) which would otherwise leave the tray
     // icon invisible while the process keeps running.
+    // Shared handler for shell change messages (TaskbarCreated, WM_DISPLAYCHANGE,
+    // WM_SETTINGCHANGE): it used to exist as three near-copies, one per message
+    // path, and they drifted. All three message paths call this now.
+    private static void HandleShellChange(int msg)
+    {
+        if (_wmTaskbarCreated != 0 && msg == (int)_wmTaskbarCreated)
+        {
+            Log("TaskbarCreated received (Explorer restarted); recreating tray icon");
+            try { RecreateTrayIcon(); } catch (Exception ex) { Log("tray recreate failed: " + ex.Message); }
+            _wakeEvent?.Set();
+        }
+        else if (msg == WM_DISPLAYCHANGE)
+        {
+            _displayChanged = true;
+            _wakeEvent?.Set();
+        }
+        else if (msg == WM_SETTINGCHANGE)
+        {
+            // Broadcast when Settings > Personalization > Colors changes
+            // ("ImmersiveColorSet"): re-evaluate the follow-Windows theme.
+            try { OnSystemThemeMaybeChanged(); } catch { }
+        }
+    }
+
     private sealed class DisplayChangeFilter : IMessageFilter
     {
         public bool PreFilterMessage(ref Message m)
         {
-            if (m.Msg == WM_DISPLAYCHANGE)
-            {
-                _displayChanged = true;
-                _wakeEvent?.Set();
-            }
-            else if (m.Msg == WM_SETTINGCHANGE)
-            {
-                // Broadcast when Settings > Personalization > Colors changes
-                // ("ImmersiveColorSet"): re-evaluate the follow-Windows theme.
-                try { OnSystemThemeMaybeChanged(); } catch { }
-            }
-            else if (_wmTaskbarCreated != 0 && m.Msg == (int)_wmTaskbarCreated)
-            {
-                Log("TaskbarCreated received (Explorer restarted); recreating tray icon (filter)");
-                try { RecreateTrayIcon(); } catch (Exception ex) { Log("tray recreate failed: " + ex.Message); }
-                _wakeEvent?.Set();
-            }
+            HandleShellChange(m.Msg);
             return false;
         }
     }
@@ -1239,21 +1247,7 @@ internal static class Program
         }
         protected override void WndProc(ref Message m)
         {
-            if (_wmTaskbarCreated != 0 && m.Msg == (int)_wmTaskbarCreated)
-            {
-                Log("TaskbarCreated received (Explorer restarted); recreating tray icon (wndproc)");
-                try { RecreateTrayIcon(); } catch (Exception ex) { Log("tray recreate failed: " + ex.Message); }
-                _wakeEvent?.Set();
-            }
-            else if (m.Msg == WM_DISPLAYCHANGE)
-            {
-                _displayChanged = true;
-                _wakeEvent?.Set();
-            }
-            else if (m.Msg == WM_SETTINGCHANGE)
-            {
-                try { OnSystemThemeMaybeChanged(); } catch { }
-            }
+            HandleShellChange(m.Msg);
             base.WndProc(ref m);
         }
         protected override void SetVisibleCore(bool value) { if (!IsHandleCreated) base.SetVisibleCore(false); else base.SetVisibleCore(value); }
@@ -1274,21 +1268,7 @@ internal static class Program
         }
         protected override void WndProc(ref Message m)
         {
-            if (_wmTaskbarCreated != 0 && m.Msg == (int)_wmTaskbarCreated)
-            {
-                Log("TaskbarCreated received (Explorer restarted); recreating tray icon (native)");
-                try { RecreateTrayIcon(); } catch (Exception ex) { Log("tray recreate failed: " + ex.Message); }
-                _wakeEvent?.Set();
-            }
-            else if (m.Msg == WM_DISPLAYCHANGE)
-            {
-                _displayChanged = true;
-                _wakeEvent?.Set();
-            }
-            else if (m.Msg == WM_SETTINGCHANGE)
-            {
-                try { OnSystemThemeMaybeChanged(); } catch { }
-            }
+            HandleShellChange(m.Msg);
             base.WndProc(ref m);
         }
     }
