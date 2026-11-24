@@ -7,28 +7,32 @@ of windows closed normal. Works for classic Win32 windows
 
 Windows closed maximized reopen maximized; windows closed normal reopen with
 their saved position/size. A window that is **minimized from maximized** still counts as
-maximized, and if a new window of the same app opens while a sibling is
-maximized (or minimized from maximized), the new one comes up maximized too,
-so maximize a folder, minimize it, and reopen it and it stays maximized.
+maximized, and a new window of an app that has **no close record of its own**
+opens maximized when a sibling of that window is currently maximized (or
+minimized from maximized). An explicit record always wins: a window last closed
+normal reopens normal even while a sibling stays maximized, so a window you
+changed from maximized to normal never pops back to maximized.
 
 Once a window is maximized, it **stays maximized** through minimize + reopen,
 no time limit: re-activating it (reopening the folder, or the window being
 restored) brings it back maximized no matter how long ago the maximize was.
 That includes the shell re-showing a folder window that is already open:
-A window that is restored to normal stays normal. The app does not re-maximize
-a live window after a restore, whichever way it was done (title bar, taskbar,
-keyboard, or a programmatic demote); the only thing that ends the remembered
-maximize is the window going normal. A window's old "closed maximized" record
-is never used to re-maximize a window that is already open and normal.
+re-opening a folder from the desktop re-uses its maximized window and sets it
+back to normal, so the app puts it back maximized.
 
-One exception: during the first 2 seconds by default (the **Open re-assert
-window** timer) after a window opens from a maximized close record, if the app demotes itself while starting (LuaTools/WPF does this
-on show), it puts the window back with no attempt limit. This also covers apps
-whose shortcut opens them maximized directly. A Restore you pick in that window
-is recognized (title-bar click, taskbar/system menu, Win+Down, or Alt+Space)
-and is left alone. After that window, every restore is yours. The close record itself never expires,
-so every future reopen still comes back maximized. A manual maximize does not
-enable this.
+A restore you make yourself stays. The app recognizes a caption button or
+double-click, a drag, Win+Down, Alt+Space, the taskbar/system menu, or any
+input on the window itself, and a window you restored is never put back. A
+demote with no input on the window (the shell re-applying a stored placement)
+is put back while the app still holds a maximize intent for that window and
+the app did not restore its normal bounds itself.
+
+The **Open re-assert window** (2 seconds by default) is the only grace for a
+fresh open: an app that demotes itself while starting (LuaTools/WPF does this
+on show) is put back with no attempt limit, as are apps whose shortcut opens
+them maximized directly. A Restore you pick in that window is left alone. The
+close record itself never expires, so every future reopen still comes back
+maximized. A manual maximize does not enable this.
 
 **State is remembered per window**, not per app: each Explorer folder keeps its
 own state (two folders can differ, one maximized, one normal), and every UWP
@@ -74,8 +78,8 @@ WindowMaximizer.exe --autostart query      # exit code 0 = enabled, 1 = disabled
 Activity is logged to `WindowMaximizer.log` in `%LOCALAPPDATA%` (falls back to
 the exe's folder if that isn't writable). At 2 MB the log is rotated to
 `WindowMaximizer.log.old`; one old file is kept. `--verbose` logs every
-window every poll plus a periodic heartbeat with watcher-pass and census-scan
-timings and managed-heap size.
+window every poll plus a periodic heartbeat with window count, watcher-pass
+time and managed-heap size.
 
 ### Timers
 
@@ -143,7 +147,7 @@ the dialog writes them. A one-run override for the multi-window settle is
   wakes the watcher the moment a window is created/shown/hidden/destroyed or
   toggles maximize/minimize, so restores react within milliseconds. A fallback poll (2 s by default)
   catches any events Windows drops under load. Idle CPU is
-  ~0.15% of one core (measured).
+  ~0.15% of total CPU (measured).
 - On each wake it enumerates top-level windows (visible, not cloaked, not owned,
   not tool windows) and reads each window's placement (`GetWindowPlacement`).
 - When a window disappears, its last state is recorded in the registry:

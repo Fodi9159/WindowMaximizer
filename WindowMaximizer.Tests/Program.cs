@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Text;
 
 internal static class TestProgram
 {
@@ -59,6 +58,25 @@ internal static class TestProgram
         var legacyScope = Program.ShortcutScope("app.exe|Class|Title");
         Equal(legacyScope.Exe, "app.exe", "legacy shortcut scope keeps the exe");
         Check(legacyScope.PathHash == null, "legacy shortcut scope has no path hash");
+
+        Check(Program.IsDialogKey("app.exe|0123456789ab|#32770"),
+            "untitled path key spots a dialog");
+        Check(Program.IsDialogKey("app.exe|0123456789ab|#32770|Save As"),
+            "titled path key spots a dialog");
+        Check(Program.IsDialogKey("app.exe|#32770|Save As"),
+            "legacy key spots a dialog");
+        Check(!Program.IsDialogKey("app.exe|0123456789ab|Notepad"),
+            "ordinary path key is not a dialog");
+
+        Equal(Program.CloseKeyForNewTitle("Old", "New", "app.exe", "Class", null),
+            "app.exe|Class|New", "close uses the title read at close");
+        Check(Program.CloseKeyForNewTitle("Same", "Same", "app.exe", "Class", null) == null,
+            "unchanged title keeps the snapshot key");
+        Check(Program.CloseKeyForNewTitle("Old", null, "app.exe", "Class", null) == null,
+            "missing close title keeps the snapshot key");
+        Equal(Program.CloseKeyForNewTitle("Old", "New", "app.exe", "Class", @"C:\Apps\app.exe"),
+            Program.BuildBaseKey("app.exe", "Class", "New", @"C:\Apps\app.exe"),
+            "changed title keeps the path-aware key");
 
         LegacyMigrationCheck();
         LegacyMigrationKeepsNewerRecord();

@@ -83,15 +83,6 @@ internal static class Program
     [DllImport("user32.dll")]
     private static extern bool SetWindowPlacement(IntPtr hWnd, ref WINDOWPLACEMENT lpwndpl);
 
-    [DllImport("user32.dll", SetLastError = true)]
-    private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter,
-        int X, int Y, int cx, int cy, uint uFlags);
-
-    private const uint SWP_NOSIZE = 0x0001;
-    private const uint SWP_NOZORDER = 0x0004;
-    private const uint SWP_NOACTIVATE = 0x0010;
-    private const uint SWP_ASYNCWINDOWPOS = 0x4000;
-
     [DllImport("user32.dll")]
     private static extern IntPtr GetForegroundWindow();
 
@@ -798,7 +789,9 @@ internal static class Program
     private static IntPtr _keyboardHook;
     private static LowLevelKeyboardProc? _keyboardProc; // kept alive: the OS holds a reference to it
     private static long _userRestoreAt;             // caption/taskbar restore click
-    private static long _userRestoreHwnd;           // 0 = taskbar-wide, else target window
+    private static long _userRestoreHwnd;           // 0 = taskbar-wide, -1 = consumed, else target
+    private static long _userActionAt;              // last mouse button or key press, any window
+    private static long _userActionHwnd;            // window that input went to (0 = none)
     private static volatile bool _displayChanged;   // set by WM_DISPLAYCHANGE on the message pump
     private static volatile bool _fullPassRequested; // show/hide/close: needs a snapshot even with polls off
     // Last placement each window was seen with, captured by the WinEvent callback.
@@ -806,7 +799,7 @@ internal static class Program
     // LOCATIONCHANGE), so a maximize followed by a close before the next poll used
     // to be invisible to the close record and was remembered as "closed normal".
     // Written on the message-pump thread, read on the watcher thread.
-    private static readonly ConcurrentDictionary<IntPtr, (bool Maximized, RECT NormalBounds, DateTime At)> ObservedPlacement = new();
+    private static readonly ConcurrentDictionary<IntPtr, (bool Maximized, RECT NormalBounds, DateTime At, string? Title)> ObservedPlacement = new();
     private static uint _wmTaskbarCreated;
     private static Form? _hiddenForm;
     private static TaskbarNativeWindow? _msgWindow;
@@ -1105,7 +1098,7 @@ internal static class Program
     // window that closes itself right after maximizing, the watcher busy in a slow
     // pass). LOCATIONCHANGE, HIDE and DESTROY all still return the placement, and
     // the watcher removes the entry when it records the close.
-    private static void ObservePlacement(IntPtr hwnd)
+    private static void ObservePlacement(IntPtr hwnd, bool withTitle = false)
     {
         try
         {
@@ -1113,7 +1106,11 @@ internal static class Program
             if (!GetWindowPlacement(hwnd, ref wp)) return;
             bool maximized = wp.showCmd == SW_SHOWMAXIMIZED
                 || (wp.showCmd == SW_SHOWMINIMIZED && (wp.flags & WPF_RESTORETOMAXIMIZED) != 0);
-            ObservedPlacement[hwnd] = (maximized, wp.rcNormalPosition, DateTime.Now);
+            // HIDE/DESTROY is the last moment the title is readable. The snapshot's
+            // title can be one poll old, which records a renamed window under the
+            // old name and loses its bounds on reopen.
+            string? title = withTitle ? GetWindowTextSafe(hwnd) : null;
+            ObservedPlacement[hwnd] = (maximized, wp.rcNormalPosition, DateTime.Now, title);
         }
         catch { }
     }
@@ -1149,8 +1146,9 @@ internal static class Program
                 if (idObject == OBJID_WINDOW)
                 {
                     // Read before the window goes away: this is the only moment the
-                    // placement of a window that closes between two polls is visible.
-                    ObservePlacement(hwnd);
+                    // placement and title of a window that closes between two polls
+                    // are visible.
+                    ObservePlacement(hwnd, withTitle: true);
                     _fullPassRequested = true;
                     _wakeEvent?.Set();
                 }
@@ -1393,13 +1391,20 @@ internal static class Program
         return p.X >= r.left && p.X <= r.right && p.Y >= r.top && p.Y <= r.top + caption;
     }
 
-    private static string ClassAt(Point p)
+    private static IntPtr RootAt(Point p)
     {
         var hit = WindowFromPoint(new POINT { x = p.X, y = p.Y });
-        if (hit == IntPtr.Zero) return "";
+        if (hit == IntPtr.Zero) return IntPtr.Zero;
         var root = GetAncestor(hit, 2); // GA_ROOT
+        return root != IntPtr.Zero ? root : hit;
+    }
+
+    private static string ClassAt(Point p)
+    {
+        var root = RootAt(p);
+        if (root == IntPtr.Zero) return "";
         var sb = new StringBuilder(64);
-        GetClassName(root != IntPtr.Zero ? root : hit, sb, sb.Capacity);
+        GetClassName(root, sb, sb.Capacity);
         return sb.ToString();
     }
 
@@ -1417,6 +1422,31 @@ internal static class Program
         long target = Interlocked.Read(ref _userRestoreHwnd);
         return target == 0 || target == hwnd.ToInt64();
     }
+
+    private static void NoteUserAction(IntPtr hwnd)
+    {
+        Interlocked.Exchange(ref _userActionHwnd, hwnd.ToInt64());
+        Interlocked.Exchange(ref _userActionAt, Environment.TickCount64);
+    }
+
+    // True when the user pressed a key or a mouse button after `when`. The
+    // re-assert exists for an app that demotes itself while it is still coming
+    // up; once the user is touching the machine, their restore is the intent,
+    // whatever gesture they used (caption button, drag, Win+Down, taskbar menu).
+    private static bool UserActedSince(DateTime when)
+    {
+        long at = Interlocked.Read(ref _userActionAt);
+        if (at == 0) return false;
+        long elapsed = (long)(DateTime.Now - when).TotalMilliseconds;
+        return elapsed >= 0 && Environment.TickCount64 - at < elapsed;
+    }
+
+    // True when the user acted on this window after `when`. A click on the
+    // desktop or the taskbar (launching the app, re-opening a folder) does not
+    // count: only input that went to the window itself means the user is
+    // driving it (caption button, drag, custom chrome, keyboard shortcut).
+    private static bool UserActedOn(IntPtr hwnd, DateTime when) =>
+        Interlocked.Read(ref _userActionHwnd) == hwnd.ToInt64() && UserActedSince(when);
 
     private static bool IsMaximizedWindow(IntPtr hwnd)
     {
@@ -1448,29 +1478,34 @@ internal static class Program
                 int msg = (int)wParam;
                 var info = Marshal.PtrToStructure<MSLLHOOKSTRUCT>(lParam);
                 var pt = new Point(info.pt.x, info.pt.y);
+                if (msg == WM_LBUTTONDOWN || msg == WM_LBUTTONDBLCLK || msg == WM_RBUTTONDOWN)
+                    NoteUserAction(RootAt(pt));
                 if (msg == WM_LBUTTONDOWN || msg == WM_LBUTTONDBLCLK)
                 {
                     var fg = GetForegroundWindow();
-                    string cls = ClassAt(pt);
-                    bool caption = fg != IntPtr.Zero && IsCaptionPoint(fg, pt);
-                    // Only a real restore gesture gets a stamp. A plain caption
-                    // click (drag) must not turn a maximized close into normal.
-                    if (fg != IntPtr.Zero && IsMaximizedWindow(fg)
-                        && (caption && (msg == WM_LBUTTONDBLCLK
-                            || IsRestoreButtonPoint(fg, pt) || cls == "#32768")))
-                        MarkUserRestore(fg);
+                    var root = RootAt(pt);
+                    bool menu = ClassAt(pt) == "#32768";
+                    var target = menu ? fg : root;
+                    // A caption button also works on a background window, where
+                    // the foreground window is still the previous one: use the
+                    // window under the pointer. Only a real restore gesture gets
+                    // a stamp, a plain caption click (drag) must not.
+                    if (target != IntPtr.Zero && IsMaximizedWindow(target)
+                        && (menu || (IsCaptionPoint(root, pt)
+                            && (msg == WM_LBUTTONDBLCLK || IsRestoreButtonPoint(root, pt)))))
+                        MarkUserRestore(target);
                 }
                 else if (msg == WM_RBUTTONDOWN)
                 {
                     var fg = GetForegroundWindow();
+                    var root = RootAt(pt);
                     string cls = ClassAt(pt);
-                    if ((fg != IntPtr.Zero && cls == "Shell_TrayWnd")
-                        || cls == "Shell_SecondaryTrayWnd")
+                    if (cls == "Shell_TrayWnd" || cls == "Shell_SecondaryTrayWnd")
                         MarkUserRestore(IntPtr.Zero); // taskbar hit: target unknown
                     else if (fg != IntPtr.Zero && cls == "#32768" && IsMaximizedWindow(fg))
                         MarkUserRestore(fg);
-                    else if (fg != IntPtr.Zero && IsCaptionPoint(fg, pt) && IsMaximizedWindow(fg))
-                        MarkUserRestore(fg); // title-bar menu has Restore
+                    else if (root != IntPtr.Zero && IsCaptionPoint(root, pt) && IsMaximizedWindow(root))
+                        MarkUserRestore(root); // title-bar menu has Restore
                 }
             }
         }
@@ -1500,6 +1535,7 @@ internal static class Program
                 int msg = (int)wParam;
                 if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN)
                 {
+                    NoteUserAction(GetForegroundWindow());
                     var info = Marshal.PtrToStructure<KBDLLHOOKSTRUCT>(lParam);
                     bool winDown = ((GetAsyncKeyState(VK_LWIN) | GetAsyncKeyState(VK_RWIN)) & 0x8000) != 0;
                     bool altDown = (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
@@ -2139,8 +2175,8 @@ internal static class Program
     // Maximizes a window WITHOUT stealing keyboard focus. The previous
     // implementation used ShowWindow(SW_SHOWMAXIMIZED), whose activation yanked
     // keyboard focus away from whatever the user was typing in - every call here
-    // can fire on a background window (retry loop, re-assert, re-launch spike, a
-    // hidden window re-showing). SetWindowPlacement applies the maximize without
+    // can fire on a background window (retry loop, re-assert, a hidden window
+    // re-showing). SetWindowPlacement applies the maximize without
     // activating; verified: the foreground window keeps focus through it.
     private static void MaximizeNoSteal(IntPtr hwnd)
     {
@@ -2221,7 +2257,6 @@ internal static class Program
     {
         var previous = new Dictionary<IntPtr, WinInfo>();
         // ---- main loop ----
-        // (re-launch poller and loop body below, after window-state declarations)
         // key -> when to stop forcing it maximized (a window may fight back during startup)
         var restoreUntil = new Dictionary<string, DateTime>(StringComparer.Ordinal);
         // Per key: when the retry loop last tried to maximize (throttled to 1/s, see
@@ -2564,8 +2599,10 @@ internal static class Program
                         bool observedMax = false;
                         RECT observedBounds = default;
                         bool observedHasBounds = false;
+                        string? observedTitle = null;
                         if (ObservedPlacement.TryRemove(hwnd, out var obs))
                         {
+                            observedTitle = obs.Title;
                             if (!obs.Maximized && IsValidNormalRect(obs.NormalBounds))
                             {
                                 observedBounds = obs.NormalBounds;
@@ -2592,8 +2629,12 @@ internal static class Program
                         // A stamped restore click is authoritative unless a fresh max
                         // event says the window was put back. Without this, a restore
                         // followed by a quick close would keep the previous max snapshot.
+                        bool usedWildcard = false;
                         if (!observedMax && WasUserRestore(hwnd))
+                        {
                             wasMaximized = false;
+                            usedWildcard = true;
+                        }
                         // A maximized window that has been continuously non-maximized up to
                         // the moment of close (past teardownGrace) really is un-maximized; a
                         // brief blip that returned to max left no sustained entry and is
@@ -2609,6 +2650,21 @@ internal static class Program
                             && DateTime.Now - lastMax <= maximizeHistory
                             && DateTime.Now - changeAt <= teardownGrace)
                             wasMaximized = true;
+                        // The taskbar-wide stamp cannot name its window. Let it decide
+                        // one close, then retire it so an unrelated close in the same
+                        // 1.5 s cannot inherit it.
+                        if (usedWildcard && Interlocked.Read(ref _userRestoreHwnd) == 0)
+                            Interlocked.CompareExchange(ref _userRestoreHwnd, -1, 0);
+                        // A title changed after the last snapshot (browser tab, document
+                        // name): record under the title read at close, or the reopen
+                        // looks up a key that was never written.
+                        string closeKey = info.Key;
+                        string? titledKey = CloseKeyForNewTitle(info.Title, observedTitle,
+                            info.Exe, info.Class, info.ExePath);
+                        if (titledKey != null && !current.Any(kv => kv.Value.BaseKey == titledKey))
+                            closeKey = titledKey;
+                        if (!wasMaximized)
+                            arrangedWindows.Add(hwnd); // remember the user closed it normal
                         lastMaximizedAt.Remove(hwnd);
                         everMaximized.Remove(hwnd);
                         lastStateAt.Remove(hwnd);
@@ -2636,25 +2692,25 @@ internal static class Program
                             { stagedBounds = info.NormalBounds; stagedHasBounds = true; }
                         }
                         lastNormalBounds.Remove(hwnd);
-                        if (pendingCloses.TryGetValue(info.Key, out var pc))
+                        if (pendingCloses.TryGetValue(closeKey, out var pc))
                         {
                             if (changeAt > pc.ChangeAt)
-                                pendingCloses[info.Key] = (wasMaximized, DateTime.Now, changeAt, stagedBounds, stagedHasBounds);
+                                pendingCloses[closeKey] = (wasMaximized, DateTime.Now, changeAt, stagedBounds, stagedHasBounds);
                             else
-                                pendingCloses[info.Key] = (pc.Maximized, DateTime.Now, pc.ChangeAt, pc.Bounds, pc.HasBounds);
+                                pendingCloses[closeKey] = (pc.Maximized, DateTime.Now, pc.ChangeAt, pc.Bounds, pc.HasBounds);
                         }
                         else
-                            pendingCloses[info.Key] = (wasMaximized, DateTime.Now, changeAt, stagedBounds, stagedHasBounds);
+                            pendingCloses[closeKey] = (wasMaximized, DateTime.Now, changeAt, stagedBounds, stagedHasBounds);
                         // Persist the group winner at once. The group is flushed up
                         // to CloseGroupMs later, so a process/session exit in that
                         // window would otherwise keep an older "maximized" record
                         // even though the user restored and closed the window. The
                         // group flush still has the last word.
-                        var staged = pendingCloses[info.Key];
-                        PersistCloseState(info.Key, staged.Maximized);
+                        var staged = pendingCloses[closeKey];
+                        PersistCloseState(closeKey, staged.Maximized);
                         if (!staged.Maximized && staged.HasBounds)
-                            PersistNormalBounds(info.Key, staged.Bounds);
-                        restoreUntil.Remove(info.Key);
+                            PersistNormalBounds(closeKey, staged.Bounds);
+                        restoreUntil.Remove(closeKey);
                     }
                 }
 
@@ -2671,10 +2727,6 @@ internal static class Program
                 }
 
                 // Track when each window was last seen maximized (see maximizeHistory above).
-                // Also remember which exes are live, so the per-iteration re-launch detector
-                // (above) only refreshes process counts for exes we already track.
-                // Rebuild the tracked-exe set under the census lock: the census
-                // snapshots it every 100ms, and only exes with a live window matter.
                 foreach (var (hwnd, info) in current)
                 {
                     // Same arrangement test as the fast pass (which normally sees
@@ -2791,6 +2843,11 @@ internal static class Program
                         continue;
                     if (restoreUntil.TryGetValue(info.Key, out var giveUp))
                     {
+                        if (arrangedWindows.Contains(hwnd) || UserRestored(hwnd))
+                        {
+                            restoreUntil.Remove(info.Key); // the user restored it: stop retrying
+                            continue;
+                        }
                         if (DateTime.Now >= giveUp)
                         {
                             restoreUntil.Remove(info.Key); // gave up; app refuses to be maximized
@@ -2805,11 +2862,18 @@ internal static class Program
                             restoreUntil.Remove(info.Key);
                             continue;
                         }
-                        // Retry at most once per second: this loop runs every fast pass
-                        // (~100ms), and each try activates the window - a stubborn window
-                        // used to be hammered with activation for up to the restore give-up timeout.
+                        // A window that just opened often overrides the first maximize:
+                        // the app is still building and shows itself normal again a
+                        // moment later (WPF, Electron, Qt). Retry quickly while the
+                        // window is new so it fills the screen as soon as the app
+                        // accepts it, then fall back to the configured gap.
+                        int retryGap = Timing.RestoreRetryMs;
+                        if (retryGap > 0
+                            && firstSeenAt.TryGetValue(hwnd, out var openedYoung)
+                            && DateTime.Now - openedYoung < TimeSpan.FromMilliseconds(Timing.OpenReassertMs))
+                            retryGap = Math.Min(retryGap, 250);
                         if (!lastRestoreTry.TryGetValue(info.Key, out var lastTry)
-                            || DateTime.Now - lastTry >= TimeSpan.FromMilliseconds(Timing.RestoreRetryMs))
+                            || DateTime.Now - lastTry >= TimeSpan.FromMilliseconds(retryGap))
                         {
                             lastRestoreTry[info.Key] = DateTime.Now;
                             lastMaxAssert[hwnd] = DateTime.Now;
@@ -2844,12 +2908,12 @@ internal static class Program
                             || (closedAt.TryGetValue(hwnd, out var closedWhen) && DateTime.Now - closedWhen <= reopenGrace
                                 && !(lastMaxAssert.TryGetValue(hwnd, out var lastRestored) && DateTime.Now - lastRestored <= reAssertGrace)))
                         && (WasClosedMaximized(info.Key, info.LegacyKey)
-                            || current.Any(kv => kv.Key != hwnd && kv.Value.BaseKey == info.BaseKey
-                                && (kv.Value.Maximized
-                                    // A sibling the user has maximized (and not since
-                                    // restored) still means "this window wants to be
-                                    // maximized" even if it's currently minimized.
-                                    || intendedMaximized.Contains(kv.Key)))))
+                            // Sibling rule only when this window has no close record
+                            // of its own: an explicit normal close must reopen
+                            // normal, always, even while a sibling stays maximized.
+                            || (RecordState(info.Key, info.LegacyKey) < 0
+                                && current.Any(kv => kv.Key != hwnd && kv.Value.BaseKey == info.BaseKey
+                                    && (kv.Value.Maximized || intendedMaximized.Contains(kv.Key))))))
                     {
                         restoreUntil[info.Key] = Timing.RestoreDeadline();
                         Log($"restored {hwnd:X} {info.Key}");
@@ -2858,8 +2922,8 @@ internal static class Program
                         MaximizeNoSteal(hwnd);
                     }
                     // Normal position/size: a window closed normal reopens with its
-                    // saved bounds. Maximized (record or live sibling) takes
-                    // precedence above, so reaching here means "should stay normal".
+                    // saved bounds. A maximized close record takes precedence above,
+                    // so reaching here means "should stay normal".
                     // Same isNew/reopen gating as the maximize path so a later
                     // resize by the user is never fought.
                     else if (!boundsRestored.Contains(hwnd)
@@ -2870,8 +2934,6 @@ internal static class Program
                             || (closedAt.TryGetValue(hwnd, out var closedWhenN) && DateTime.Now - closedWhenN <= reopenGrace
                                 && !(lastMaxAssert.TryGetValue(hwnd, out var lastRestoredN) && DateTime.Now - lastRestoredN <= reAssertGrace)))
                         && RecordState(info.Key, info.LegacyKey) == 0
-                        && !current.Any(kv => kv.Key != hwnd && kv.Value.BaseKey == info.BaseKey
-                            && (kv.Value.Maximized || intendedMaximized.Contains(kv.Key)))
                         && TryGetNormalBounds(info.Key, out var savedBounds, info.LegacyKey)
                         && !SameRect(info.NormalBounds, savedBounds))
                     {
@@ -2994,33 +3056,69 @@ internal static class Program
             return IsExplorerTitleSettle(hwnd, exe, cls, baseKey);
         }
 
+        // True when the user, not the app, put this window back to normal: a
+        // restore gesture, or input on the window itself after our maximize
+        // (drag, keyboard shortcut, custom chrome with no caption buttons we
+        // recognize). Input that never reached the window (the launch click on
+        // the desktop or taskbar) does not count.
+        bool UserRestored(IntPtr hwnd)
+        {
+            if (WasUserRestore(hwnd))
+                return true;
+            if (openRestoreAt.TryGetValue(hwnd, out var openedAt) && UserActedOn(hwnd, openedAt))
+                return true;
+            return lastMaxAssert.TryGetValue(hwnd, out var assertedAt) && UserActedOn(hwnd, assertedAt);
+        }
+
+        // A window opened from a maximized close record can demote itself moments
+        // later while it is still starting (LuaTools/WPF does this on show). Put it
+        // back during the short open-settle window. A window that was maximized
+        // and is demoted later without any input on it (the shell re-opening a
+        // folder) is put back too, for as long as the maximize intent lives. The
+        // user's own restore always wins and is left alone.
+        bool TryReAssertDemote(IntPtr hwnd, bool maximizedNow)
+        {
+            if (maximizedNow)
+                return false;
+            if (arrangedWindows.Contains(hwnd))
+                return false; // closed normal: don't re-max a window the user closed as normal
+            bool opened = openRestoreAt.TryGetValue(hwnd, out var openedAt)
+                && DateTime.Now - openedAt <= reAssertGrace;
+            // The user put the window back to normal (caption button, double
+            // click, drag, Win+Down, taskbar menu). Their restore is final: mark
+            // the window arranged so the reopen gate and the restore retries stop
+            // too, and never re-assert it. Only for a window that was maximized
+            // or is on its open restore: a click while some other, never-maximized
+            // window opens must not cancel that window's own restore.
+            bool maxIntent = opened || intendedMaximized.Contains(hwnd)
+                || lastMaximizedAt.ContainsKey(hwnd) || everMaximized.Contains(hwnd);
+            if (maxIntent && UserRestored(hwnd))
+            {
+                arrangedWindows.Add(hwnd);
+                return false;
+            }
+            // A window the shell demoted long after it opened: re-opening a
+            // folder from the desktop re-uses its window and puts it back to
+            // normal. Put it back while this window is still the one we last
+            // maximized and WSK did not restore its normal bounds itself.
+            if (!opened && (!intendedMaximized.Contains(hwnd) || boundsRestored.Contains(hwnd)))
+                return false;
+            var placement = new WINDOWPLACEMENT { length = Marshal.SizeOf<WINDOWPLACEMENT>() };
+            if (!GetWindowPlacement(hwnd, ref placement) || placement.showCmd != SW_SHOWNORMAL)
+                return false; // minimized (or already moving): not a demote
+            lastMaxAssert[hwnd] = DateTime.Now;
+            unMaximizedSince.Remove(hwnd);
+            lastStateAt[hwnd] = (true, DateTime.Now);
+            Log($"re-assert {hwnd:X} (demoted to normal without a user restore)");
+            MaximizeNoSteal(hwnd);
+            return true;
+        }
+
         // How long this window must be on screen before a placement write. An app
         // with another visible window of its own process is in a multi-window
         // transition (tabs moved to a new window, a split, a dialog stack) and gets
         // the full settle; a lone window gets the short base. `windows` is the last
         // snapshot: previous for the fast path, current for the full pass.
-        // A window opened from a maximized close record can demote itself moments
-        // later while it is still starting (LuaTools/WPF does this on show). Put it
-        // back during the short open-settle window only. After that, a restore is
-        // the user's and is left alone. The close record itself never expires, so
-        // every future reopen still comes back maximized.
-        bool TryReAssertDemote(IntPtr hwnd, bool maximizedNow)
-        {
-            if (maximizedNow)
-                return false;
-            if (!openRestoreAt.TryGetValue(hwnd, out var openedAt)
-                || DateTime.Now - openedAt > reAssertGrace)
-                return false;
-            if (WasUserRestore(hwnd))
-                return false; // the user's caption/taskbar restore, not the app's startup demote
-            lastMaxAssert[hwnd] = DateTime.Now;
-            unMaximizedSince.Remove(hwnd);
-            lastStateAt[hwnd] = (true, DateTime.Now);
-            Log($"re-assert {hwnd:X} (app demoted a window WSK just restored)");
-            MaximizeNoSteal(hwnd);
-            return true;
-        }
-
         int SettleFor(IntPtr hwnd, uint pid, Dictionary<IntPtr, WinInfo> windows)
         {
             int multi = SettleMs;
@@ -3210,6 +3308,7 @@ internal static class Program
                                 Log($"restored {hwnd:X} {key} (immediate, sibling maximized)");
                                 lastMaxAssert[hwnd] = DateTime.Now;
                                 openRestoreAt[hwnd] = DateTime.Now;
+                                restoreUntil[key] = Timing.RestoreDeadline();
                                 MaximizeNoSteal(hwnd);
                                 return false;
                             }
@@ -3220,62 +3319,48 @@ internal static class Program
                 }
                 if (!shouldRestore)
                 {
-                    // Record says normal: still honor a live maximized sibling of the
-                    // same folder (maximize -> reopen must stay maximized even though
-                    // the folder was never closed maximized to write a record).
-                    foreach (var (oh, oinfo) in previous)
-                    {
-                        if (oh == hwnd || oinfo.BaseKey != baseKey) continue;
-                        if (oinfo.Maximized || intendedMaximized.Contains(oh))
-                        {
-                            shouldRestore = true;
-                            break;
-                        }
-                    }
-                    if (!shouldRestore)
-                    {
-                        // Normal position/size: pending staged bounds win over the
-                        // flushed record (quick restart before the close group
-                        // flushes). Maximized already returned above, so reaching
-                        // here means "should stay normal". One-shot per hwnd: after
-                        // the first restore a user move must win, not be fought
-                        // for the 5s title-settle window. Dialogs are move-only
-                        // (see IsDialogClass), so position alone decides "already
-                        // there" for them.
-                        if (boundsRestored.Contains(hwnd))
-                            return false;
-                        RECT nb = default;
-                        bool hasNb = false;
-                        if (pending.TryGetValue(key, out var pcb) && !pcb.Maximized && pcb.HasBounds)
-                        { nb = pcb.Bounds; hasNb = true; }
-                        else if (TryGetNormalBounds(key, out var rb, legacyKey))
-                        { nb = rb; hasNb = true; }
-                        if (hasNb)
-                        {
-                            bool isDialog = IsDialogClass(cls);
-                            bool alreadyThere = isDialog
-                                ? (placement.rcNormalPosition.left == nb.left && placement.rcNormalPosition.top == nb.top)
-                                : SameRect(placement.rcNormalPosition, nb);
-                            if (alreadyThere)
-                            {
-                                boundsRestored.Add(hwnd);
-                                return false; // already there: no flicker, no log spam
-                            }
-                            if (isDialog)
-                                Log($"skipped {hwnd:X} {key} bounds {nb.left},{nb.top},{nb.right},{nb.bottom} (immediate, dialog observe-only)");
-                            else
-                            {
-                                Log($"restored {hwnd:X} {key} bounds {nb.left},{nb.top},{nb.right},{nb.bottom} (immediate, normal)");
-                                RestoreNormalBoundsNoSteal(hwnd, nb);
-                            }
-                            boundsRestored.Add(hwnd);
-                        }
+                    // Normal position/size: pending staged bounds win over the
+                    // flushed record (quick restart before the close group
+                    // flushes). Maximized already returned above, so reaching
+                    // here means "should stay normal". One-shot per hwnd: after
+                    // the first restore a user move must win, not be fought
+                    // for the 5s title-settle window. Dialogs are move-only
+                    // (see IsDialogClass), so position alone decides "already
+                    // there" for them.
+                    if (boundsRestored.Contains(hwnd))
                         return false;
+                    RECT nb = default;
+                    bool hasNb = false;
+                    if (pending.TryGetValue(key, out var pcb) && !pcb.Maximized && pcb.HasBounds)
+                    { nb = pcb.Bounds; hasNb = true; }
+                    else if (TryGetNormalBounds(key, out var rb, legacyKey))
+                    { nb = rb; hasNb = true; }
+                    if (hasNb)
+                    {
+                        bool isDialog = IsDialogClass(cls);
+                        bool alreadyThere = isDialog
+                            ? (placement.rcNormalPosition.left == nb.left && placement.rcNormalPosition.top == nb.top)
+                            : SameRect(placement.rcNormalPosition, nb);
+                        if (alreadyThere)
+                        {
+                            boundsRestored.Add(hwnd);
+                            return false; // already there: no flicker, no log spam
+                        }
+                        if (isDialog)
+                            Log($"skipped {hwnd:X} {key} bounds {nb.left},{nb.top},{nb.right},{nb.bottom} (immediate, dialog observe-only)");
+                        else
+                        {
+                            Log($"restored {hwnd:X} {key} bounds {nb.left},{nb.top},{nb.right},{nb.bottom} (immediate, normal)");
+                            RestoreNormalBoundsNoSteal(hwnd, nb);
+                        }
+                        boundsRestored.Add(hwnd);
                     }
+                    return false;
                 }
                 Log($"restored {hwnd:X} {key} (immediate)");
                 lastMaxAssert[hwnd] = DateTime.Now;
                 openRestoreAt[hwnd] = DateTime.Now;
+                restoreUntil[key] = Timing.RestoreDeadline(); // keep trying if the app overrides the first maximize
                 MaximizeNoSteal(hwnd);
                 return false;
             }
@@ -3648,6 +3733,16 @@ internal static class Program
         return (key[..first], isHash ? hash : null);
     }
 
+    // Key shapes: legacy exe|class[|title], path-aware exe|hash|class[|title].
+    // The second segment says where the class is; counting segments mistakes an
+    // untitled path-aware key for a legacy one and reads the hash as the class.
+    internal static bool IsDialogKey(string key)
+    {
+        var parts = key.Split('|');
+        int classIndex = ShortcutScope(key).PathHash != null ? 2 : 1;
+        return parts.Length > classIndex && IsDialogClass(parts[classIndex]);
+    }
+
     private static bool HasLiveWindowFor(string key, Dictionary<IntPtr, WinInfo> current)
     {
         var (exe, pathHash) = ShortcutScope(key);
@@ -3660,6 +3755,18 @@ internal static class Program
                 return true;
         }
         return false;
+    }
+
+    // The snapshot's title can be one poll old. When the close event carried a
+    // different title, this returns the key to record under so the next launch
+    // finds it; null means keep the snapshot key.
+    internal static string? CloseKeyForNewTitle(string snapshotTitle, string? observedTitle,
+        string exe, string cls, string? exePath)
+    {
+        if (string.IsNullOrEmpty(observedTitle)
+            || string.Equals(observedTitle, snapshotTitle, StringComparison.Ordinal))
+            return null;
+        return BuildBaseKey(exe, cls, observedTitle, exePath);
     }
 
     private static void RecordClosed(string key, bool maximized, bool syncShortcut = true)
@@ -3705,9 +3812,9 @@ internal static class Program
         }
     }
 
-    private static void PersistNormalBounds(string key, RECT rc)
+    private static bool PersistNormalBounds(string key, RECT rc)
     {
-        if (!IsValidNormalRect(rc)) return;
+        if (!IsValidNormalRect(rc)) return false;
         try
         {
             using var keyHandle = Registry.CurrentUser.CreateSubKey(RegRoot);
@@ -3715,10 +3822,12 @@ internal static class Program
             keyHandle.SetValue(boundsName, $"{rc.left},{rc.top},{rc.right},{rc.bottom}",
                 RegistryValueKind.String);
             MarkSeen(keyHandle, boundsName);
+            return true;
         }
         catch (Exception ex)
         {
             Log("bounds save failed: " + ex.Message);
+            return false;
         }
     }
 
@@ -3726,20 +3835,8 @@ internal static class Program
 
     private static void RecordNormalBounds(string key, RECT rc)
     {
-        if (!IsValidNormalRect(rc))
-            return;
-        try
-        {
-            using var keyHandle = Registry.CurrentUser.CreateSubKey(RegRoot);
-            string boundsName = BoundsValueName(key);
-            keyHandle.SetValue(boundsName, $"{rc.left},{rc.top},{rc.right},{rc.bottom}", RegistryValueKind.String);
-            MarkSeen(keyHandle, boundsName);
+        if (PersistNormalBounds(key, rc))
             Log($"closed {key} bounds {rc.left},{rc.top},{rc.right},{rc.bottom} (normal)");
-        }
-        catch (Exception ex)
-        {
-            Log("bounds save failed: " + ex.Message);
-        }
     }
 
     private static bool TryGetNormalBounds(string key, out RECT rc, string? legacyKey = null)
@@ -3818,7 +3915,11 @@ internal static class Program
     private sealed class ShellLookupRequest
     {
         public required IntPtr Hwnd;
-        public readonly ManualResetEventSlim Done = new(false);
+        // TaskCompletionSource instead of ManualResetEventSlim: waiting on a
+        // ManualResetEventSlim creates a kernel event per Explorer window open,
+        // and nothing ever disposes it. A Task is collected with the request.
+        public readonly TaskCompletionSource<bool> Done =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
         public string? ExpectedTitle;
     }
 
@@ -3850,7 +3951,7 @@ internal static class Program
                 }
                 finally
                 {
-                    request.Done.Set();
+                    request.Done.TrySetResult(true);
                 }
             }
         })
@@ -3899,7 +4000,7 @@ internal static class Program
         StartShellLookupWorker();
         var request = new ShellLookupRequest { Hwnd = hwnd };
         if (!ShellLookupQueue.TryAdd(request)) return null;
-        if (request.Done.Wait(timeout))
+        if (request.Done.Task.Wait(timeout))
         {
             Interlocked.Exchange(ref _shellLookupTimeouts, 0);
             return request.ExpectedTitle;
@@ -3948,17 +4049,13 @@ internal static class Program
     {
         try
         {
-            var parts = key.Split('|');
             var (exe, pathHash) = ShortcutScope(key);
             string scope = exe + "|" + (pathHash ?? "");
             // Hosts that carry other apps' windows: their "shortcut" isn't the app's.
             if (exe.Equals(UwpFrameExe, StringComparison.OrdinalIgnoreCase)
                 || exe.Equals("explorer.exe", StringComparison.OrdinalIgnoreCase))
                 return;
-            // Path-aware keys are exe|pathHash|class|title; legacy keys are
-            // exe|class|title. Skip dialogs in either shape.
-            int classIndex = parts.Length >= 4 ? 2 : 1;
-            if (parts.Length > classIndex && IsDialogClass(parts[classIndex]))
+            if (IsDialogKey(key))
                 return;
 
             string? lnk;
@@ -4036,6 +4133,7 @@ internal static class Program
         foreach (var d in new[]
         {
             Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory),
+            Environment.GetFolderPath(Environment.SpecialFolder.CommonDesktopDirectory),
             Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
                 @"Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar"),
             Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.StartMenu), "Programs"),

@@ -15,6 +15,11 @@ public class WMP {
     [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int c);
     [DllImport("user32.dll")] public static extern bool GetWindowPlacement(IntPtr h, ref WP p);
     [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
+    [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, ref R r);
+    [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] public static extern void mouse_event(uint f, int dx, int dy, uint d, IntPtr e);
+    [DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte scan, uint flags, IntPtr extra);
     [StructLayout(LayoutKind.Sequential)] public struct P { public int x, y; }
     [StructLayout(LayoutKind.Sequential)] public struct R { public int l, t, r, b; }
     [StructLayout(LayoutKind.Sequential)] public struct WP { public int length, flags, showCmd; public P min, max; public R normal; }
@@ -86,6 +91,32 @@ function Clear-State([string]$exe, [string]$exePath, [string]$cls, [string]$titl
         }
     }
 }
+# Restore with a real caption double-click: the app now puts back a window
+# demoted without input, so a programmatic ShowWindow would be re-maximized.
+# The window must be foreground for the input to land on it.
+function Restore-ByTitleBar([IntPtr]$h) {
+    for ($i = 0; $i -lt 4 -and [WMP]::GetForegroundWindow() -ne $h; $i++) {
+        [WMP]::keybd_event(0x12, 0, 0, [IntPtr]::Zero)
+        [WMP]::keybd_event(0x1B, 0, 0, [IntPtr]::Zero)
+        Start-Sleep -Milliseconds 50
+        [WMP]::keybd_event(0x1B, 0, 2, [IntPtr]::Zero)
+        [WMP]::keybd_event(0x12, 0, 2, [IntPtr]::Zero)
+        Start-Sleep -Milliseconds 450
+    }
+    if ([WMP]::GetForegroundWindow() -ne $h) { return $false }
+    $r = New-Object WMP+R
+    [void][WMP]::GetWindowRect($h, [ref]$r)
+    [WMP]::SetCursorPos([int](($r.l + $r.r) / 2), $r.t + 12)
+    Start-Sleep -Milliseconds 80
+    [WMP]::mouse_event(2, 0, 0, 0, [IntPtr]::Zero)
+    Start-Sleep -Milliseconds 30
+    [WMP]::mouse_event(4, 0, 0, 0, [IntPtr]::Zero)
+    Start-Sleep -Milliseconds 40
+    [WMP]::mouse_event(2, 0, 0, 0, [IntPtr]::Zero)
+    Start-Sleep -Milliseconds 30
+    [WMP]::mouse_event(4, 0, 0, 0, [IntPtr]::Zero)
+    return $true
+}
 function Test-Cycle([string]$name, [scriptblock]$open, [string]$title, [string]$exe, [string]$exePath, [string]$cls) {
     # Close first: a stale test window can write its state after the clear.
     Close-Title $title
@@ -103,14 +134,18 @@ function Test-Cycle([string]$name, [scriptblock]$open, [string]$title, [string]$
     $max = if ($h -eq [IntPtr]::Zero) { -1 } else { Get-State $h }
     Check ($max -eq 3) "$name reopens maximized (got $max)"
     if ($h -ne [IntPtr]::Zero) {
-        # Wait past the open re-assert window before restoring, otherwise this
-        # programmatic restore can look like an app self-demote.
+        # Wait past the open re-assert window, then restore the way a user does.
         Start-Sleep -Seconds 3
-        [void][WMP]::ShowWindow($h, 1)
+        if (-not (Restore-ByTitleBar $h)) {
+            Check $false "$name window is foreground for the restore"
+            Close-Title $title
+            return
+        }
         # Let Explorer commit the restore before the app's next placement pass;
         # without the short gap the close can race the transition animation.
-        Start-Sleep -Milliseconds 300
-        [void](Get-State $h)
+        Start-Sleep -Milliseconds 500
+        $restored = Get-State $h
+        Check ($restored -eq 1) "$name restores on a title-bar double-click (got $restored)"
         # Wait past MaximizeHistoryMs so a late max reading cannot decide this
         # close as maximized; the point here is the record, not animation timing.
         Start-Sleep -Seconds 4
