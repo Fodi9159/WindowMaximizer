@@ -97,6 +97,21 @@ internal static class TestProgram
         Equal(Program.AssignInstance(h3, "k", map), 3, "third instance gets #3");
         Equal(Program.AssignInstance(h2, "other", map), 1, "a new base key starts at 1");
 
+        Check(Program.ShouldStartRestoreCandidate(wasPresentInPrevious: false, alreadyCandidate: false),
+            "unsettled window first seen in a later pass becomes a restore candidate");
+        Check(!Program.ShouldStartRestoreCandidate(wasPresentInPrevious: true, alreadyCandidate: false),
+            "window already seen in previous pass is not a new candidate");
+        Check(!Program.ShouldStartRestoreCandidate(wasPresentInPrevious: false, alreadyCandidate: true),
+            "existing restore candidate is not restarted");
+        Equal(Program.RestoreCandidateWindowMs(titleSettleMs: 0, baseSettleMs: 150, multiSettleMs: 500), 500,
+            "candidate retry window covers multi-window settle");
+        Equal(Program.RestoreCandidateWindowMs(titleSettleMs: 5000, baseSettleMs: 150, multiSettleMs: 500), 5000,
+            "candidate retry window covers title settle");
+        Check(!Program.WideStampCovers(stampAgeMs: 300, windowAgeMs: 100),
+            "taskbar restore stamp does not cover a window that appeared after the click");
+        Check(Program.WideStampCovers(stampAgeMs: 300, windowAgeMs: 900),
+            "taskbar restore stamp covers a window that was already open");
+
         Console.WriteLine(_failed == 0 ? "All checks passed." : $"{_failed} check(s) failed.");
         return _failed == 0 ? 0 : 1;
     }

@@ -181,7 +181,9 @@ the dialog writes them. A one-run override for the multi-window settle is
   class key (which is their key anyway).
 - When a window appears whose key was recorded as closed-maximized, it is
   maximized via `SetWindowPlacement` (no focus steal); when recorded as
-  closed-normal with saved bounds, its position/size is restored.
+  closed-normal with saved bounds, its position/size is restored. Windows that
+  are already open when the app starts are left alone; their record is applied
+  the next time they open.
 - Closes are grouped per key (an app like Win11 Notepad owns several visible
   windows at once), and a short "recently maximized" history covers UWP's
   teardown animation, which briefly reverts the frame to normal on close. The

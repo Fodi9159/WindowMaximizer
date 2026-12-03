@@ -792,7 +792,9 @@ internal static partial class Program
     private static IntPtr _keyboardHook;
     private static LowLevelKeyboardProc? _keyboardProc; // kept alive: the OS holds a reference to it
     private static long _userRestoreAt;             // caption/taskbar restore click
-    private static long _userRestoreHwnd;           // 0 = taskbar-wide, -1 = consumed, else target
+    private static long _userRestoreHwnd;           // 0 = taskbar-wide, else target
+    private static long _explicitRestoreAt;         // gesture that itself restores (button, Win+Down)
+    private static long _explicitRestoreHwnd;
     private static long _userActionAt;              // last mouse button or key press, any window
     private static long _userActionHwnd;            // window that input went to (0 = none)
     private static volatile bool _displayChanged;   // set by WM_DISPLAYCHANGE on the message pump
@@ -1010,11 +1012,14 @@ internal static partial class Program
         var startItem = new ToolStripMenuItem("Start with Windows (elevated)")
         {
             CheckOnClick = true,
-            Checked = _autoStartKnown == 1,
-            Enabled = _autoStartKnown >= 0,
             ToolTipText = "Runs at sign-in as administrator via a scheduled task (no UAC prompt)",
         };
+        // Claim the slot before reading the state: otherwise the background probe
+        // can land between the two and its update would be dropped, leaving the
+        // item unchecked and disabled. Later results arrive via SetAutoStartKnown.
         _autoStartItem = startItem;
+        startItem.Checked = _autoStartKnown == 1;
+        startItem.Enabled = _autoStartKnown >= 0;
         bool reverting = false;
         startItem.CheckedChanged += (_, _) =>
         {
@@ -1351,9 +1356,10 @@ internal static partial class Program
     }
 
     // Low-level mouse hook: recognizes a user Restore before the window demotes.
-    // A caption click (Restore button, double-click, drag) or a taskbar/system-menu
+    // A caption click (Restore button, double-click) or a taskbar/system-menu
     // right-click stamps _userRestoreAt. The post-open re-assert then knows the
-    // demote was the user's and leaves it alone. No position history is stored.
+    // demote was the user's and leaves it alone. Only the first kind is explicit
+    // enough to decide a close. No position history is stored.
     private static void InstallMouseHook()
     {
         try
@@ -1391,20 +1397,56 @@ internal static partial class Program
         return sb.ToString();
     }
 
-    private static void MarkUserRestore(IntPtr hwnd)
+    // `strong` means the gesture itself restored the window (restore button,
+    // double-click, Win+Down). A menu that merely contains Restore (caption or
+    // taskbar right-click, Alt+Space, a click on a system-menu item) is not
+    // explicit: the user may be closing the maximized window from that menu, and
+    // that close must stay maximized. Menu stamps only stop the re-assert.
+    private static void MarkUserRestore(IntPtr hwnd, bool strong = false)
     {
+        if (strong)
+        {
+            Interlocked.Exchange(ref _explicitRestoreHwnd, hwnd.ToInt64());
+            Interlocked.Exchange(ref _explicitRestoreAt, Environment.TickCount64);
+        }
         Interlocked.Exchange(ref _userRestoreHwnd, hwnd.ToInt64());
         Interlocked.Exchange(ref _userRestoreAt, Environment.TickCount64);
     }
 
-    private static bool WasUserRestore(IntPtr hwnd)
+    // Only an explicit restore gesture may decide a close. WasUserRestore still
+    // answers for the re-assert, where a menu stamp is enough to leave the
+    // user's restore alone.
+    private static bool WasExplicitRestore(IntPtr hwnd)
+    {
+        long at = Interlocked.Read(ref _explicitRestoreAt);
+        if (at == 0 || Environment.TickCount64 - at > Timing.UserRestoreMs)
+            return false;
+        return Interlocked.Read(ref _explicitRestoreHwnd) == hwnd.ToInt64();
+    }
+
+    // A taskbar-wide stamp names no window, so it only speaks for windows that
+    // were already on screen when the click landed (see WideStampCovers). Callers
+    // that decide a fresh open pass the window's first-seen time; the others keep
+    // the old wide answer, where any taskbar restore means "the user is driving".
+    private static bool WasUserRestore(IntPtr hwnd, DateTime? firstSeen = null)
     {
         long at = Interlocked.Read(ref _userRestoreAt);
         if (at == 0 || Environment.TickCount64 - at > Timing.UserRestoreMs)
             return false;
         long target = Interlocked.Read(ref _userRestoreHwnd);
-        return target == 0 || target == hwnd.ToInt64();
+        if (target != 0)
+            return target == hwnd.ToInt64();
+        return firstSeen is not DateTime seen || WideStampCovers(Environment.TickCount64 - at,
+            (long)(DateTime.Now - seen).TotalMilliseconds);
     }
+
+    // A taskbar-wide restore stamp (a right-click on the taskbar, which names no
+    // window) can only be about windows that already existed when it was made.
+    // A window first seen after the click is a fresh open: without this, opening
+    // an app from the taskbar right after a taskbar right-click silently skipped
+    // its maximize and it opened normal despite a maximized record.
+    internal static bool WideStampCovers(long stampAgeMs, long windowAgeMs) =>
+        windowAgeMs >= stampAgeMs;
 
     private static void NoteUserAction(IntPtr hwnd)
     {
@@ -1476,7 +1518,7 @@ internal static partial class Program
                     if (target != IntPtr.Zero && IsMaximizedWindow(target)
                         && (menu || (IsCaptionPoint(root, pt)
                             && (msg == WM_LBUTTONDBLCLK || IsRestoreButtonPoint(root, pt)))))
-                        MarkUserRestore(target);
+                        MarkUserRestore(target, strong: !menu);
                 }
                 else if (msg == WM_RBUTTONDOWN)
                 {
@@ -1524,8 +1566,9 @@ internal static partial class Program
                     bool altDown = (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
                     // Win+Down restores a maximized window; Alt+Space opens the
                     // system menu, whose Restore item is reachable by keyboard.
-                    if ((info.vkCode == VK_DOWN && winDown)
-                        || (info.vkCode == VK_SPACE && altDown))
+                    if (info.vkCode == VK_DOWN && winDown)
+                        MarkUserRestore(GetForegroundWindow(), strong: true);
+                    else if (info.vkCode == VK_SPACE && altDown)
                         MarkUserRestore(GetForegroundWindow());
                 }
             }
@@ -2012,19 +2055,15 @@ internal static partial class Program
                     $"{AutoStartTaskName}-{Guid.NewGuid():N}.xml");
                 try
                 {
-                    // Keep the file open with read sharing while schtasks reads it,
-                    // so another process cannot replace it between write and read.
-                    using (var fs = new FileStream(xmlPath, FileMode.CreateNew, FileAccess.Write, FileShare.Read))
-                    {
-                        using (var writer = new StreamWriter(fs, Encoding.Unicode, 4096, leaveOpen: true))
-                        {
-                            writer.Write(BuildTaskXml(exe));
-                            writer.Flush();
-                        }
-                        fs.Flush(flushToDisk: true);
-                        if (!RunSchTasks("/create", "/tn", AutoStartTaskName, "/xml", xmlPath, "/f"))
-                            return false;
-                    }
+                    // Close the file before schtasks opens it. schtasks opens the
+                    // XML read-only without write sharing, so a handle we still hold
+                    // fails the create with a sharing violation. The unpredictable
+                    // name still stops another process swapping the file meanwhile.
+                    using (var fs = new FileStream(xmlPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                    using (var writer = new StreamWriter(fs, Encoding.Unicode))
+                        writer.Write(BuildTaskXml(exe));
+                    if (!RunSchTasks("/create", "/tn", AutoStartTaskName, "/xml", xmlPath, "/f"))
+                        return false;
                 }
                 finally
                 {
@@ -2239,6 +2278,10 @@ internal static partial class Program
     private static void WatcherLoop(bool verbose)
     {
         var previous = new Dictionary<IntPtr, WinInfo>();
+        // Windows already open when the watcher starts are adopted as they are:
+        // their record is applied only the next time they open. Restoring them on
+        // launch would undo a restore the user made before the app restarted.
+        bool seeded = false;
         // ---- main loop ----
         // key -> when to stop forcing it maximized (a window may fight back during startup)
         var restoreUntil = new Dictionary<string, DateTime>(StringComparer.Ordinal);
@@ -2323,6 +2366,8 @@ internal static partial class Program
         // can re-maximize it if that happens within reAppearGrace.
         var reAppearMax = new Dictionary<IntPtr, DateTime>();
         var titleSettleWindow = TimeSpan.FromMilliseconds(Timing.TitleSettleMs);
+        var restoreCandidateWindow = TimeSpan.FromMilliseconds(
+            RestoreCandidateWindowMs(Timing.TitleSettleMs, Timing.BaseSettleMs, Timing.SettleMs));
         // How long after a window was close-detected a reappearance is still
         // re-evaluated for restore (spans the close-record flush delay, so a tray
         // re-show or fast restart right after closing is never missed).
@@ -2392,6 +2437,8 @@ internal static partial class Program
                 teardownGrace = TimeSpan.FromMilliseconds(Timing.TeardownGraceMs);
                 reAssertGrace = TimeSpan.FromMilliseconds(Timing.OpenReassertMs);
                 titleSettleWindow = TimeSpan.FromMilliseconds(Timing.TitleSettleMs);
+                restoreCandidateWindow = TimeSpan.FromMilliseconds(
+                    RestoreCandidateWindowMs(Timing.TitleSettleMs, Timing.BaseSettleMs, Timing.SettleMs));
                 reopenGrace = TimeSpan.FromMilliseconds(Timing.ReopenGraceMs);
                 reAppearGrace = TimeSpan.FromMilliseconds(Timing.ReappearGraceMs);
 
@@ -2424,13 +2471,16 @@ internal static partial class Program
                 // (see PlacementSettleMs). A CREATE event fires while the window is still being
                 // created (WS_VISIBLE applied right after) and titles can settle after
                 // show, so an undecided window becomes a candidate and is re-checked
-                // each iteration until it resolves or ages out (mirrors the full
-                // pass's title-settle window, but targeted at just these windows so it
+                // each iteration until it resolves or ages out (covering placement
+                // and title settling, but targeted at just these windows so it
                 // stays fast). A window that stays hidden (a deliberate hidden helper)
                 // is never touched.
                 while (ShowQueue.TryDequeue(out var shown))
                 {
-                    if (!candidateSince.ContainsKey(shown))
+                    // No baseline yet: "just appeared" and "was already open" look
+                    // the same until the first snapshot runs (see `seeded`).
+                    if (!seeded) continue;
+                    if (!restoreCandidates.Contains(shown) || !candidateSince.ContainsKey(shown))
                         candidateSince[shown] = DateTime.Now;
                     if (TryRestoreNow(shown, pendingCloses))
                         restoreCandidates.Add(shown);
@@ -2440,7 +2490,7 @@ internal static partial class Program
                 foreach (var hwnd in restoreCandidates.ToList())
                 {
                     if (!candidateSince.TryGetValue(hwnd, out var candSince)
-                        || DateTime.Now - candSince > titleSettleWindow)
+                        || DateTime.Now - candSince > restoreCandidateWindow)
                     { restoreCandidates.Remove(hwnd); continue; }
                     if (TryRestoreNow(hwnd, pendingCloses))
                         restoreCandidates.Add(hwnd);
@@ -2612,11 +2662,9 @@ internal static partial class Program
                         // A stamped restore click is authoritative unless a fresh max
                         // event says the window was put back. Without this, a restore
                         // followed by a quick close would keep the previous max snapshot.
-                        bool usedWildcard = false;
-                        if (!observedMax && WasUserRestore(hwnd))
+                        if (!observedMax && WasExplicitRestore(hwnd))
                         {
                             wasMaximized = false;
-                            usedWildcard = true;
                         }
                         // A maximized window that has been continuously non-maximized up to
                         // the moment of close (past teardownGrace) really is un-maximized; a
@@ -2628,16 +2676,11 @@ internal static partial class Program
                         // maximize if the final normal state is brief (UWP close
                         // animation reverts for ~0.5s); a deliberate un-maximize
                         // keeps the window normal longer and is a normal close.
-                        else if (!WasUserRestore(hwnd)
+                        else if (!WasExplicitRestore(hwnd)
                             && !wasMaximized && lastMaximizedAt.TryGetValue(hwnd, out var lastMax)
                             && DateTime.Now - lastMax <= maximizeHistory
                             && DateTime.Now - changeAt <= teardownGrace)
                             wasMaximized = true;
-                        // The taskbar-wide stamp cannot name its window. Let it decide
-                        // one close, then retire it so an unrelated close in the same
-                        // 1.5 s cannot inherit it.
-                        if (usedWildcard && Interlocked.Read(ref _userRestoreHwnd) == 0)
-                            Interlocked.CompareExchange(ref _userRestoreHwnd, -1, 0);
                         // A title changed after the last snapshot (browser tab, document
                         // name): record under the title read at close, or the reopen
                         // looks up a key that was never written.
@@ -2712,10 +2755,12 @@ internal static partial class Program
                 // Track when each window was last seen maximized (see maximizeHistory above).
                 foreach (var (hwnd, info) in current)
                 {
-                    // Same arrangement test as the fast pass (which normally sees
-                    // the snap first): the restore rect moving means the user placed
-                    // the window, so any pending maximize for it is cancelled.
+                    // A maximize->normal change whose restore rect moved is the user
+                    // arranging the window, so a pending maximize is cancelled. A window
+                    // still waiting for its open decision resizes itself on startup;
+                    // that is not the user, so ignore it until decided.
                     bool userArranged = !displayChanged && !info.Maximized
+                        && !restoreCandidates.Contains(hwnd)
                         && NormalRectChanged(hwnd, info.NormalBounds);
                     if (IsValidNormalRect(info.NormalBounds))
                         lastNormalBounds[hwnd] = info.NormalBounds;
@@ -2804,6 +2849,7 @@ internal static partial class Program
                         else
                             continue; // still settling: don't restore on a stale record yet
                     }
+                    if (!seeded) continue; // first pass only adopts what is already open
                     if (info.Maximized)
                     {
                         restoreUntil.Remove(info.Key); // already maximized, nothing to do
@@ -2823,7 +2869,20 @@ internal static partial class Program
                     if (settle > 0
                         && (!firstSeenAt.TryGetValue(hwnd, out var seenAtNow)
                             || DateTime.Now - seenAtNow < TimeSpan.FromMilliseconds(settle)))
+                    {
+                        // A window whose show event was dropped (or first seen on
+                        // this snapshot) would otherwise never be restored: this pass
+                        // adopts it into `previous` before the settle ends, so the
+                        // ordinary new-window gate will reject it next pass. Keep it
+                        // on the immediate path, which retries until it settles.
+                        if (ShouldStartRestoreCandidate(previous.ContainsKey(hwnd),
+                            restoreCandidates.Contains(hwnd)))
+                        {
+                            restoreCandidates.Add(hwnd);
+                            candidateSince[hwnd] = DateTime.Now;
+                        }
                         continue;
+                    }
                     if (restoreUntil.TryGetValue(info.Key, out var giveUp))
                     {
                         if (arrangedWindows.Contains(hwnd) || UserRestored(hwnd))
@@ -2884,10 +2943,11 @@ internal static partial class Program
                     // yet, cloak at show, dropped event) and would otherwise leave
                     // the window normal forever despite the record saying maximized.
                     else if (!arrangedWindows.Contains(hwnd)
-                        && !WasUserRestore(hwnd)
+                        && !WasUserRestore(hwnd, firstSeenAt.TryGetValue(hwnd, out var stampSeen)
+                            ? stampSeen : null)
                         && (!previous.ContainsKey(hwnd)
                             || (previous.TryGetValue(hwnd, out var prevNew) && prevNew.Pid != info.Pid)
-                            || IsExplorerTitleSettle(hwnd, info.Exe, info.Class, info.BaseKey)
+                            || IsTitleSettle(hwnd, info.Exe, info.Class, info.BaseKey)
                             || (closedAt.TryGetValue(hwnd, out var closedWhen) && DateTime.Now - closedWhen <= reopenGrace
                                 && !(lastMaxAssert.TryGetValue(hwnd, out var lastRestored) && DateTime.Now - lastRestored <= reAssertGrace)))
                         && (WasClosedMaximized(info.Key, info.LegacyKey)
@@ -2913,7 +2973,7 @@ internal static partial class Program
                         && !arrangedWindows.Contains(hwnd)
                         && (!previous.ContainsKey(hwnd)
                             || (previous.TryGetValue(hwnd, out var prevNorm) && prevNorm.Pid != info.Pid)
-                            || IsExplorerTitleSettle(hwnd, info.Exe, info.Class, info.BaseKey)
+                            || IsTitleSettle(hwnd, info.Exe, info.Class, info.BaseKey)
                             || (closedAt.TryGetValue(hwnd, out var closedWhenN) && DateTime.Now - closedWhenN <= reopenGrace
                                 && !(lastMaxAssert.TryGetValue(hwnd, out var lastRestoredN) && DateTime.Now - lastRestoredN <= reAssertGrace)))
                         && RecordState(info.Key, info.LegacyKey) == 0
@@ -2928,6 +2988,7 @@ internal static partial class Program
                 }
 
                 previous = current;
+                seeded = true;
 
                 // Free instance slots for windows that vanished without a full pass
                 // (created and destroyed between polls): a burned slot would drift the
@@ -3013,15 +3074,23 @@ internal static partial class Program
         // tabs, document saves, terminal prompts) are content updates: running the
         // open-restore logic for them would undo a user snap or explicit Restore,
         // because the close record still says "maximized" until the window closes.
-        bool IsExplorerTitleSettle(IntPtr hwnd, string exe, string cls, string baseKey)
+        bool IsTitleSettle(IntPtr hwnd, string exe, string cls, string baseKey)
         {
-            if (!exe.Equals("explorer.exe", StringComparison.OrdinalIgnoreCase)
-                || !cls.Equals("CabinetWClass", StringComparison.Ordinal))
+            // Any window whose title changes before we have acted on it is treated
+            // as still settling into its real title - not just Explorer folders.
+            // Apps such as Tauri/Electron first show a short or generic title and
+            // then the full one a moment later (Cline shows "Cline" then
+            // "Cline v0.0.51"); without this the restore decision runs on the
+            // provisional title and misses the record stored under the final one.
+            // Once we have restored or the user has snapped/restored the window,
+            // title changes are left alone so a routine content update (browser
+            // tab, document save) cannot re-trigger an open restore.
+            if (arrangedWindows.Contains(hwnd))
+                return false;
+            if (lastMaxAssert.ContainsKey(hwnd))
                 return false;
             return previous.TryGetValue(hwnd, out var old)
-                && old.BaseKey != baseKey
-                && firstSeenAt.TryGetValue(hwnd, out var seenAt)
-                && DateTime.Now - seenAt <= titleSettleWindow;
+                && old.BaseKey != baseKey;
         }
 
         // The immediate path only decides windows that are opening or reopening.
@@ -3034,9 +3103,18 @@ internal static partial class Program
                 return false; // user snapped/moved it: never re-run open-restore
             if (!previous.TryGetValue(hwnd, out var old) || old.Pid != pid)
                 return true; // new window (or the handle was reused by a new process)
+            // A window that just opened is in restoreCandidates while it waits out
+            // its settle. The full pass adopts it into `previous` before that wait
+            // ends, and without this it would cancel the open restore the moment the
+            // settle expires, so the window would open normal despite a maximized
+            // record.
+            if (restoreCandidates.Contains(hwnd)
+                && firstSeenAt.TryGetValue(hwnd, out var openedYoung)
+                && DateTime.Now - openedYoung <= restoreCandidateWindow)
+                return true;
             if (closedAt.TryGetValue(hwnd, out var closedWhen) && DateTime.Now - closedWhen <= reopenGrace)
                 return true; // re-shown after a close (tray app, quick restart)
-            return IsExplorerTitleSettle(hwnd, exe, cls, baseKey);
+            return IsTitleSettle(hwnd, exe, cls, baseKey);
         }
 
         // True when the user, not the app, put this window back to normal: a
@@ -3144,17 +3222,16 @@ internal static partial class Program
                 // later, and the transitory window only exists for that moment.
                 // Single-window apps settle quickly; a process with other windows is
                 // in a transition and gets the full delay.
-                int settle = SettleFor(hwnd, pid, previous);
-                if (settle > 0)
+                if (!visibleSince.TryGetValue(hwnd, out var windowVisible))
                 {
-                    if (!visibleSince.TryGetValue(hwnd, out var windowVisible))
-                    {
-                        visibleSince[hwnd] = DateTime.Now;
-                        return true;
-                    }
-                    if (DateTime.Now - windowVisible < TimeSpan.FromMilliseconds(settle))
-                        return true;
+                    windowVisible = DateTime.Now;
+                    visibleSince[hwnd] = windowVisible;
+                    candidateSince[hwnd] = windowVisible;
                 }
+                int settle = SettleFor(hwnd, pid, previous);
+                if (settle > 0
+                    && DateTime.Now - windowVisible < TimeSpan.FromMilliseconds(settle))
+                    return true;
 
                 var placement = new WINDOWPLACEMENT { length = Marshal.SizeOf<WINDOWPLACEMENT>() };
                 if (!GetWindowPlacement(hwnd, ref placement)) return false;
@@ -3242,7 +3319,10 @@ internal static partial class Program
                 if (title.Length == 0)
                     return true;
                 var baseKey = BuildBaseKey(exe, cls, title, exePath);
-                if (WasUserRestore(hwnd))
+                // Never tracked before now, so treat it as just appeared: a
+                // taskbar-wide stamp from before it opened is not about it.
+                if (WasUserRestore(hwnd, firstSeenAt.TryGetValue(hwnd, out var seenAtOpen)
+                    ? seenAtOpen : DateTime.Now))
                     return false;
                 if (!IsRestoreCandidate(hwnd, pid, baseKey, exe, cls))
                     return false;
@@ -3389,6 +3469,12 @@ internal static partial class Program
         hwndInstance[hwnd] = (baseKey, idx);
         return idx;
     }
+
+    internal static bool ShouldStartRestoreCandidate(bool wasPresentInPrevious, bool alreadyCandidate) =>
+        !wasPresentInPrevious && !alreadyCandidate;
+
+    internal static int RestoreCandidateWindowMs(int titleSettleMs, int baseSettleMs, int multiSettleMs) =>
+        Math.Max(titleSettleMs, Math.Max(baseSettleMs, multiSettleMs));
 
     // Shared trackable predicate: used by both Snapshot and TryRestoreNow so the
     // filter (owned dialogs, tool windows, hidden/cloaked, tray/explorer roots)
