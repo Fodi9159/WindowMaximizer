@@ -46,8 +46,9 @@ Run `WindowMaximizer.exe`. It lives in the system tray (no console window).
 Keep it running; it must be alive while windows open and close to record and
 restore state. Right-click the tray icon for the menu:
 
-- **Start with Windows (elevated)**: check/uncheck to enable or disable
-  auto-start at sign-in. Creates a scheduled task (`WindowMaximizer`, logon
+- **Start with Windows (elevated)**: on by default, so the app starts at
+  sign-in. Unchecking it is remembered as an explicit opt-out; later starts
+  never turn it back on. Check it again to re-enable. Creates a scheduled task (`WindowMaximizer`, logon
   trigger, highest privileges) that starts the app **as administrator with no
   UAC prompt**. See below for why that matters.
 - **Timers...**: opens a dialog for every polling interval, settle delay and
@@ -100,7 +101,7 @@ closes; **Cancel** closes without saving (anything already applied stays).
 | Fallback safety poll | 2000 | Idle safety-net poll for events the shell hook misses. |
 | No-poll candidate recheck | 100 | Recheck rate for a just-opened window when every other poll is off. |
 | Window text read | 300 | `SendMessageTimeout` limit for reading a window title. |
-| Restore give-up | 15000 | How long to keep trying to restore a window that refuses. |
+| Restore warning delay | 15000 | How long a window may refuse to maximize before a one-time warning. Restores keep retrying either way. |
 | Restore retry gap | 1000 | Minimum gap between attempts to restore a window that refuses. |
 | Explorer folder lookup | 250 | How long to wait for Explorer's shell location before using its title. |
 | Explorer lookup retry | 30000 | Delay before retrying the fast lookup after two timeouts. |
@@ -117,8 +118,8 @@ closes; **Cancel** closes without saving (anything already applied stays).
 
 Each row has an **On** checkbox. Uncheck it to ignore that timer while testing:
 settle and grace values act as `0` (immediate or disabled), a disabled poll
-falls back to the next slower poll, the text timeout drops to no wait, restore
-give-up retries forever, the no-poll candidate recheck stops, Explorer lookup
+falls back to the next slower poll, the text timeout drops to no wait, the
+restore warning is never shown (retries continue), the no-poll candidate recheck stops, Explorer lookup
 skips the fast path and waits for the title, and state cleanup never prunes.
 Turning off Explorer lookup retry keeps the fast path off until restart. The state is
 stored as `<Name>Enabled` (DWORD `0`/`1`) beside each value. **Defaults**
@@ -134,8 +135,8 @@ process gets the multi-window delay. The ONLYOFFICE "Unpin tab to window" case
 is a multi-window transition: it makes several short-lived windows, and writing
 placement into one of them used to blank the page.
 
-Window records older than 90 days are pruned at startup, so browser tabs and
-one-off programs do not grow the registry forever.
+Window records are kept until they are overwritten or you delete them; there
+is no automatic age-based pruning.
 
 The registry names are `SettleMs`, `BaseSettleMs`, `CandidatePollMs`, and so on;
 the dialog writes them. A one-run override for the multi-window settle is
@@ -149,7 +150,8 @@ the dialog writes them. A one-run override for the multi-window settle is
   catches any events Windows drops under load. Idle CPU is
   ~0.15% of total CPU (measured).
 - On each wake it enumerates top-level windows (visible, not cloaked, not owned,
-  not tool windows) and reads each window's placement (`GetWindowPlacement`).
+  not tool windows, not on the ignored-class list) and reads each window's
+  placement (`GetWindowPlacement`).
 - When a window disappears, its last state is recorded in the registry:
   `HKCU\Software\WindowMaximizer` (one DWORD per window key
   `<exe>|<pathHash>|<class>|<title>`, or `<exe>|<pathHash>|<class>` when the
@@ -177,11 +179,19 @@ the dialog writes them. A one-run override for the multi-window settle is
 - The class key is **never** used as a fallback for a titled window: it is
   shared by every window of that class (two Explorer folders, or two Steam
   dialogs), so falling back to it would merge per-window states back together.
-  Titled windows restore from their title key only; untitled windows use the
-  class key (which is their key anyway).
+  Untitled windows use the class key (which is their key anyway).
+- **Title changes do not lose state.** Browsers, terminals and editors change
+  their title during a window's life. Each titled window also has a
+  title-independent record, used only when its title-derived key has no record.
+  An exact record always wins, so an explicit normal close still reopens normal.
+  Explorer folders and UWP apps have no title-independent record, because their
+  titles tell separate windows apart.
 - When a window appears whose key was recorded as closed-maximized, it is
   maximized via `SetWindowPlacement` (no focus steal); when recorded as
-  closed-normal with saved bounds, its position/size is restored. Windows that
+  closed-normal with saved bounds, its position/size is restored. A restore a
+  window refuses is retried until it sticks. After the restore warning delay, a
+  one-time tray notification says the window may run elevated, and retries
+  continue. Windows that
   are already open when the app starts are left alone; their record is applied
   the next time they open.
 - Closes are grouped per key (an app like Win11 Notepad owns several visible
@@ -191,7 +201,8 @@ the dialog writes them. A one-run override for the multi-window settle is
   not only from the last poll, so a maximize followed by a close before the next
   poll still records as maximized. A maximized close is written to the registry
   at once (the group flush only refines it), so exiting or logging off right after
-  the close cannot lose it.
+  the close cannot lose it. When Windows ends the session, the pending close
+  groups are flushed before the session closes.
 - Window text is read with `SendMessageTimeout` (never `GetWindowText`, which
   blocks forever on a hung window), so a hung window anywhere on the system
   can never block the watcher. (Explorer first shows a generic "File Explorer"

@@ -112,11 +112,81 @@ internal static class TestProgram
         Check(Program.WideStampCovers(stampAgeMs: 300, windowAgeMs: 900),
             "taskbar restore stamp covers a window that was already open");
 
+        Check(Program.ShouldAutoStart(enabled: false, optedOut: false),
+            "first run enables automatic startup");
+        Check(!Program.ShouldAutoStart(enabled: false, optedOut: true),
+            "explicit autostart opt-out is respected");
+        Check(!Program.ShouldAutoStart(enabled: true, optedOut: false),
+            "existing autostart task is left alone");
+
+        string dynamicA = Program.TitleFallbackKey("browser.exe", "BrowserWindow", "Inbox - Browser",
+            @"C:\Apps\browser.exe")!;
+        string dynamicB = Program.TitleFallbackKey("browser.exe", "BrowserWindow", "Docs - Browser",
+            @"C:\Apps\browser.exe")!;
+        Equal(dynamicA, dynamicB, "dynamic-title fallback key is independent of the title");
+        Check(dynamicA != Program.BuildBaseKey("browser.exe", "BrowserWindow", "Inbox - Browser",
+            @"C:\Apps\browser.exe"), "dynamic-title fallback cannot collide with a real title key");
+        Check(Program.TitleFallbackKey("explorer.exe", "CabinetWClass", "Docs - File Explorer",
+            @"C:\Windows\explorer.exe") == null, "Explorer folders keep title-only identity");
+        Check(Program.TitleFallbackKey("ApplicationFrameHost.exe", "ApplicationFrameWindow", "Calculator",
+            @"C:\Windows\System32\ApplicationFrameHost.exe") == null,
+            "UWP apps keep title-only identity");
+        Check(Program.TitleFallbackKey("app.exe", "Class", "", @"C:\Apps\app.exe") == null,
+            "untitled windows do not use dynamic-title fallback");
+
+        DynamicFallbackRecordCheck();
+        ExactNormalWinsOverFallbackMaximizedCheck();
+
         Console.WriteLine(_failed == 0 ? "All checks passed." : $"{_failed} check(s) failed.");
         return _failed == 0 ? 0 : 1;
     }
 
     private const string RegRoot = @"Software\WindowMaximizer";
+
+    private static void DynamicFallbackRecordCheck()
+    {
+        string id = Guid.NewGuid().ToString("N");
+        string title = id + " - Browser";
+        string key = Program.BuildBaseKey("testfallback.exe", "Class", title, @"C:\Apps\testfallback.exe");
+        string fallback = Program.TitleFallbackKey("testfallback.exe", "Class", title, @"C:\Apps\testfallback.exe")!;
+        string name = Program.RegValueName(key);
+        string fallbackName = Program.RegValueName(fallback);
+        try
+        {
+            Program.PersistCloseState(key, true, fallback);
+            using (var reg = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(RegRoot))
+                Equal(reg!.GetValue(fallbackName) as int?, 1, "a titled close also writes title-independent fallback state");
+        }
+        finally
+        {
+            using var reg = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(RegRoot);
+            foreach (string value in new[] { name, fallbackName }) reg?.DeleteValue(value, false);
+        }
+    }
+
+    private static void ExactNormalWinsOverFallbackMaximizedCheck()
+    {
+        string id = Guid.NewGuid().ToString("N");
+        string key = $"testfallback-{id}|Class|Title";
+        string fallback = $"testfallback-{id}|Class|{Program.TitleFallbackMarker}";
+        string name = Program.RegValueName(key);
+        string fallbackName = Program.RegValueName(fallback);
+        try
+        {
+            using (var reg = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(RegRoot))
+            {
+                reg!.SetValue(name, 0, Microsoft.Win32.RegistryValueKind.DWord);
+                reg.SetValue(fallbackName, 1, Microsoft.Win32.RegistryValueKind.DWord);
+            }
+            Equal(Program.RecordStateForTest(key, null, fallback), 0,
+                "an exact normal close record wins over fallback maximized");
+        }
+        finally
+        {
+            using var reg = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(RegRoot);
+            foreach (string value in new[] { name, fallbackName }) reg?.DeleteValue(value, false);
+        }
+    }
 
     private static void LegacyMigrationCheck()
     {
