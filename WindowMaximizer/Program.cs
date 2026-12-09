@@ -847,6 +847,9 @@ internal static partial class Program
     // Last accepted wake for a renamed window, keyed by handle + process so a
     // reused handle cannot suppress the new window's first rename.
     private static readonly ConcurrentDictionary<(IntPtr Hwnd, uint Pid), long> NameWakeAt = new();
+    // A window that has renamed since it appeared gets the long title-settle
+    // retry window; ordinary windows only need the short placement settle.
+    private static readonly ConcurrentDictionary<IntPtr, DateTime> RenamedAt = new();
     private const int NameWakeThrottleMs = 200;
     private static System.Threading.Timer? _nameWakeTimer;
     private static WinEventDelegate? _winEventProc; // kept alive: the OS holds a reference to it
@@ -1231,6 +1234,7 @@ internal static partial class Program
                         ObservedPlacement.TryRemove(hwnd, out _); // new window, not a reuse of an old reading
                         TitleCache.TryRemove(hwnd, out _);        // and not a reuse of an old title
                         ForgetNameWakes(hwnd);                    // nor of an old rename throttle
+                        RenamedAt.TryRemove(hwnd, out _);          // nor of an old rename
                     }
                     else
                         ObservePlacement(hwnd);
@@ -1290,6 +1294,7 @@ internal static partial class Program
                 // A child's own title is not the top-level window's title, so it
                 // must not invalidate every cached title or wake the watcher.
                 if (GetAncestor(hwnd, 2) != hwnd) break;
+                RenamedAt[hwnd] = DateTime.Now;
                 // A hidden window can be renamed and then shown, so its cache entry
                 // is invalidated too; only the wake is skipped while it is hidden.
                 Interlocked.Increment(ref _nameGeneration);
@@ -2609,8 +2614,11 @@ internal static partial class Program
         // can re-maximize it if that happens within reAppearGrace.
         var reAppearMax = new Dictionary<IntPtr, DateTime>();
         var titleSettleWindow = TimeSpan.FromMilliseconds(Timing.TitleSettleMs);
-        var restoreCandidateWindow = TimeSpan.FromMilliseconds(
-            RestoreCandidateWindowMs(Timing.TitleSettleMs, Timing.BaseSettleMs, Timing.SettleMs));
+        // Ordinary windows settle in the base/multi placement delay. Only a window
+        // that actually renamed needs the long title-settle window.
+        TimeSpan CandidateWindowFor(IntPtr hwnd) =>
+            TimeSpan.FromMilliseconds(CandidateRetryWindowMs(
+                RenamedAt.ContainsKey(hwnd), Timing.TitleSettleMs, Timing.BaseSettleMs, Timing.SettleMs));
         // How long after a window was close-detected a reappearance is still
         // re-evaluated for restore (spans the close-record flush delay, so a tray
         // re-show or fast restart right after closing is never missed).
@@ -2682,8 +2690,6 @@ internal static partial class Program
                 teardownGrace = TimeSpan.FromMilliseconds(Timing.TeardownGraceMs);
                 reAssertGrace = TimeSpan.FromMilliseconds(Timing.OpenReassertMs);
                 titleSettleWindow = TimeSpan.FromMilliseconds(Timing.TitleSettleMs);
-                restoreCandidateWindow = TimeSpan.FromMilliseconds(
-                    RestoreCandidateWindowMs(Timing.TitleSettleMs, Timing.BaseSettleMs, Timing.SettleMs));
                 reopenGrace = TimeSpan.FromMilliseconds(Timing.ReopenGraceMs);
                 reAppearGrace = TimeSpan.FromMilliseconds(Timing.ReappearGraceMs);
 
@@ -2750,24 +2756,37 @@ internal static partial class Program
                     // poll for as long as that window lived.
                     bool knownCandidate = candidateSince.TryGetValue(shown, out var candSeen);
                     if (knownCandidate && !restoreCandidates.Contains(shown)
-                        && DateTime.Now - candSeen > restoreCandidateWindow)
-                        continue; // aged out; do not re-arm it
+                        && DateTime.Now - candSeen > CandidateWindowFor(shown))
+                    {
+                        RenamedAt.TryRemove(shown, out _); // aged out; do not re-arm it
+                        continue;
+                    }
                     if (!knownCandidate)
                         candidateSince[shown] = DateTime.Now;
                     if (TryRestoreNow(shown, pendingCloses))
                         restoreCandidates.Add(shown);
                     else
+                    {
                         restoreCandidates.Remove(shown);
+                        RenamedAt.TryRemove(shown, out _);
+                    }
                 }
                 foreach (var hwnd in restoreCandidates.ToList())
                 {
                     if (!candidateSince.TryGetValue(hwnd, out var candSince)
-                        || DateTime.Now - candSince > restoreCandidateWindow)
-                    { restoreCandidates.Remove(hwnd); continue; }
+                        || DateTime.Now - candSince > CandidateWindowFor(hwnd))
+                    {
+                        restoreCandidates.Remove(hwnd);
+                        RenamedAt.TryRemove(hwnd, out _);
+                        continue;
+                    }
                     if (TryRestoreNow(hwnd, pendingCloses))
                         restoreCandidates.Add(hwnd);
                     else
+                    {
                         restoreCandidates.Remove(hwnd);
+                        RenamedAt.TryRemove(hwnd, out _);
+                    }
                 }
 
                 if (fast && !fullDue)
@@ -3112,7 +3131,10 @@ internal static partial class Program
                     if (!previous.TryGetValue(hwnd, out var prevAdopt)
                         || prevAdopt.Pid != info.Pid
                         || prevAdopt.BaseKey != info.BaseKey)
+                    {
+                        RenamedAt[hwnd] = DateTime.Now;
                         AdoptLegacyRecord(info.Key, info.LegacyKey);
+                    }
                     // Flush a pending close for this key now, so a quick restart is
                     // restored too, but only once the group has settled. A partial
                     // group (multi-window apps close over several passes) would
@@ -3330,6 +3352,10 @@ internal static partial class Program
                     foreach (var k in NameWakeAt.Keys.ToList())
                         if (!NameWakeAt.TryGetValue(k, out var at) || at < nameCutoff)
                             NameWakeAt.TryRemove(k, out _);
+                    foreach (var h in RenamedAt.Keys.ToList())
+                        if (!RenamedAt.TryGetValue(h, out var renamedAt)
+                            || renamedAt < DateTime.Now - TimeSpan.FromMilliseconds(Timing.StateCleanupMs))
+                            RenamedAt.TryRemove(h, out _);
                 }
                 foreach (var h in TitleCache.Keys.ToList())
                     if (!current.ContainsKey(h))
@@ -3420,7 +3446,7 @@ internal static partial class Program
             // record.
             if (restoreCandidates.Contains(hwnd)
                 && firstSeenAt.TryGetValue(hwnd, out var openedYoung)
-                && DateTime.Now - openedYoung <= restoreCandidateWindow)
+                && DateTime.Now - openedYoung <= CandidateWindowFor(hwnd))
                 return true;
             if (closedAt.TryGetValue(hwnd, out var closedWhen) && DateTime.Now - closedWhen <= reopenGrace)
                 return true; // re-shown after a close (tray app, quick restart)
@@ -3789,8 +3815,10 @@ internal static partial class Program
     internal static bool ShouldStartRestoreCandidate(bool wasPresentInPrevious, bool alreadyCandidate) =>
         !wasPresentInPrevious && !alreadyCandidate;
 
-    internal static int RestoreCandidateWindowMs(int titleSettleMs, int baseSettleMs, int multiSettleMs) =>
-        Math.Max(titleSettleMs, Math.Max(baseSettleMs, multiSettleMs));
+    // Only a window that actually renamed gets the long title-settle window.
+    // Everything else settles in the base/multi placement delay.
+    internal static int CandidateRetryWindowMs(bool titleSettling, int titleSettleMs, int baseSettleMs, int multiSettleMs) =>
+        Math.Max(baseSettleMs, Math.Max(multiSettleMs, titleSettling ? titleSettleMs : 0));
 
     // Shared trackable predicate: used by both Snapshot and TryRestoreNow so the
     // filter (owned dialogs, tool windows, hidden/cloaked, tray/explorer roots)

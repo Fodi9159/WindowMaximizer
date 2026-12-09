@@ -103,10 +103,12 @@ internal static class TestProgram
             "window already seen in previous pass is not a new candidate");
         Check(!Program.ShouldStartRestoreCandidate(wasPresentInPrevious: false, alreadyCandidate: true),
             "existing restore candidate is not restarted");
-        Equal(Program.RestoreCandidateWindowMs(titleSettleMs: 0, baseSettleMs: 150, multiSettleMs: 500), 500,
-            "candidate retry window covers multi-window settle");
-        Equal(Program.RestoreCandidateWindowMs(titleSettleMs: 5000, baseSettleMs: 150, multiSettleMs: 500), 5000,
-            "candidate retry window covers title settle");
+        Equal(Program.CandidateRetryWindowMs(titleSettling: false, titleSettleMs: 5000, baseSettleMs: 150, multiSettleMs: 500), 500,
+            "ordinary candidate retry window is the placement settle");
+        Equal(Program.CandidateRetryWindowMs(titleSettling: true, titleSettleMs: 5000, baseSettleMs: 150, multiSettleMs: 500), 5000,
+            "a renamed candidate retry window covers title settle");
+        Equal(Program.CandidateRetryWindowMs(titleSettling: false, titleSettleMs: 0, baseSettleMs: 150, multiSettleMs: 500), 500,
+            "a disabled title settle does not shorten the multi-window settle");
         Check(!Program.WideStampCovers(stampAgeMs: 300, windowAgeMs: 100),
             "taskbar restore stamp does not cover a window that appeared after the click");
         Check(Program.WideStampCovers(stampAgeMs: 300, windowAgeMs: 900),

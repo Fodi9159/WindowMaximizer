@@ -95,7 +95,7 @@ closes; **Cancel** closes without saving (anything already applied stays).
 | --- | ---: | --- |
 | Single-window settle | 150 | Wait before placing a lone window. `0` writes immediately. |
 | Multi-window settle | 500 | Wait while the process has several windows open. `0` writes immediately. |
-| Candidate recheck | 50 | Recheck rate for a just-opened window while its title settles. |
+| Candidate recheck | 50 | Recheck rate for a just-opened window while it settles. Short for ordinary windows; only a window that renames gets the long title-settle window. |
 | Fast placement poll | 200 | Placement poll while a maximized window exists. |
 | Full pass poll | 250 | Full-pass rate while a reopen, close or restore is pending. |
 | Fallback safety poll | 2000 | Idle safety-net poll for events the shell hook misses. |
@@ -110,7 +110,7 @@ closes; **Cancel** closes without saving (anything already applied stays).
 | Un-maximize commit | 650 | How long a normal reading must last before it counts as a real restore. |
 | Maximize history | 2500 | How long a recent maximize can decide the close state and fast polling. |
 | Reappear grace | 2000 | How long a re-shown window is watched for a self-demote. |
-| Title settle | 5000 | How long Explorer's generic title may settle into the folder name. |
+| Title settle | 5000 | How long a window that renames on open may settle into its final title, such as Explorer's generic title becoming the folder name. |
 | Reopen grace | 5000 | How long after a close a re-show counts as a reopen. |
 | Close group settle | 1000 | Quiet time before a close group is written. |
 | Close group maximum | 3000 | Maximum time a close group waits for sibling closes. |
