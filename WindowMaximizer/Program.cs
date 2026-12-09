@@ -834,11 +834,12 @@ internal static partial class Program
     private static readonly ConcurrentQueue<IntPtr> ShowQueue = new();
     // Titles are the only cross-process read in a snapshot (SendMessageTimeout into
     // each app's UI thread), so each one is kept until its window renames itself.
-    // Gen is the NAMECHANGE counter at the moment the title was read: an entry whose
-    // gen is still current is a title no event has invalidated. Pid guards handles
-    // the OS reused for a new process.
+    // Gen is that window's NAMECHANGE counter at the moment the title was read:
+    // an entry whose gen is still current is a title no event invalidated. A
+    // global counter would make one rename re-read every window's title. Pid
+    // guards handles the OS reused for a new process.
     private static readonly ConcurrentDictionary<IntPtr, (uint Pid, string Title, int Gen)> TitleCache = new();
-    private static int _nameGeneration;             // bumped by NAMECHANGE in the WinEvent callback
+    private static readonly ConcurrentDictionary<IntPtr, int> TitleGen = new();
     // Two narrow hooks: create/show/hide/destroy and state/location/name. The old
     // single hook covered the whole numeric range in between, so focus and resize
     // events on every window in the system called into us for nothing.
@@ -1233,6 +1234,7 @@ internal static partial class Program
                     {
                         ObservedPlacement.TryRemove(hwnd, out _); // new window, not a reuse of an old reading
                         TitleCache.TryRemove(hwnd, out _);        // and not a reuse of an old title
+                        TitleGen.TryRemove(hwnd, out _);           // nor of an old rename counter
                         ForgetNameWakes(hwnd);                    // nor of an old rename throttle
                         RenamedAt.TryRemove(hwnd, out _);          // nor of an old rename
                     }
@@ -1297,7 +1299,7 @@ internal static partial class Program
                 RenamedAt[hwnd] = DateTime.Now;
                 // A hidden window can be renamed and then shown, so its cache entry
                 // is invalidated too; only the wake is skipped while it is hidden.
-                Interlocked.Increment(ref _nameGeneration);
+                TitleGen.AddOrUpdate(hwnd, 1, (_, gen) => gen + 1);
                 if (!IsWindowVisible(hwnd)) break;
                 ShowQueue.Enqueue(hwnd); // cheap: drained on any later wake
                 if (GetWindowThreadProcessId(hwnd, out uint namePid) == 0) break;
@@ -3360,6 +3362,9 @@ internal static partial class Program
                 foreach (var h in TitleCache.Keys.ToList())
                     if (!current.ContainsKey(h))
                         TitleCache.TryRemove(h, out _);
+                foreach (var h in TitleGen.Keys.ToList())
+                    if (!current.ContainsKey(h))
+                        TitleGen.TryRemove(h, out _);
                 // ObservedPlacement: only a reading younger than maximizeHistory can
                 // decide a close, so older entries (filtered-out tool/owned windows,
                 // a handle whose close was never detected) can never fire - drop them
@@ -3555,9 +3560,8 @@ internal static partial class Program
                 // queued here forever: it never settles into a snapshot, so its clock
                 // reset every pass and pinned the loop at the 50ms candidate rate.
                 if (GetAncestor(hwnd, 2) != hwnd) return false; // GA_ROOT
-                if (!IsTrackableWindow(hwnd)) return false; // owned dialog, tool window, ignored class
+                if (!IsTrackableWindow(hwnd, out var cls)) return false; // owned dialog, tool window, ignored class
 
-                var cls = GetText(hwnd, GetClassName);
                 // Window possibly still being built: keep watching, write nothing yet.
                 // The clock starts at the first visible sighting, not when the window
                 // was queued: apps create their native windows hidden and show them
@@ -3823,13 +3827,16 @@ internal static partial class Program
     // Shared trackable predicate: used by both Snapshot and TryRestoreNow so the
     // filter (owned dialogs, tool windows, hidden/cloaked, tray/explorer roots)
     // stays identical in the two paths.
-    private static bool IsTrackableWindow(IntPtr hwnd)
+    private static bool IsTrackableWindow(IntPtr hwnd, out string cls)
     {
+        cls = "";
         if (GetWindow(hwnd, GW_OWNER) != IntPtr.Zero) return false;       // owned window (dialog, popup)
         if ((GetWindowLong(hwnd, GWL_EXSTYLE) & WS_EX_TOOLWINDOW) != 0) return false;
         if (DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, out int cloaked, sizeof(int)) == 0 && cloaked != 0)
             return false;
-        var cls = GetText(hwnd, GetClassName);
+        // Read the class only after the cheap filters reject the windows that
+        // never need it. Callers reuse this value instead of reading it again.
+        cls = GetText(hwnd, GetClassName);
         return cls.Length > 0 && !IgnoredClasses.Contains(cls);
     }
 
@@ -3853,10 +3860,8 @@ internal static partial class Program
                     return true;
                 if (!IsWindowVisible(hwnd))
                     return true;
-                if (!IsTrackableWindow(hwnd))
+                if (!IsTrackableWindow(hwnd, out var cls))
                     return true; // owned dialog, tool window, cloaked UWP, ignored class
-
-                var cls = GetText(hwnd, GetClassName);
 
                 var placement = new WINDOWPLACEMENT { length = Marshal.SizeOf<WINDOWPLACEMENT>() };
                 bool maximized = false;
@@ -3886,7 +3891,7 @@ internal static partial class Program
                 // key would merge unrelated windows, so leave it untracked.
                 if (exe.Equals("unknown.exe", StringComparison.OrdinalIgnoreCase))
                     return true;
-                int nameGen = Volatile.Read(ref _nameGeneration);
+                int nameGen = TitleGen.TryGetValue(hwnd, out var gen) ? gen : 0;
                 string title;
                 bool haveCached = TitleCache.TryGetValue(hwnd, out var cached) && cached.Pid == pid;
                 if (haveCached && cached.Gen == nameGen)
@@ -4013,7 +4018,7 @@ internal static partial class Program
     // The cross-process SendMessageTimeout is what makes a snapshot expensive.
     private static string CachedWindowTitle(IntPtr hwnd, uint pid)
     {
-        int gen = Volatile.Read(ref _nameGeneration);
+        int gen = TitleGen.TryGetValue(hwnd, out var counter) ? counter : 0;
         if (TitleCache.TryGetValue(hwnd, out var cached) && cached.Pid == pid && cached.Gen == gen)
             return cached.Title;
         var title = GetWindowTextSafe(hwnd);

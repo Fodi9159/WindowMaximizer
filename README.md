@@ -163,7 +163,8 @@ the dialog writes them. A one-run override for the multi-window settle is
   spot a user Restore gesture are installed only during that same short grace.
 - On each wake it enumerates top-level windows (visible, not cloaked, not owned,
   not tool windows, not on the ignored-class list) and reads each window's
-  placement (`GetWindowPlacement`).
+  placement (`GetWindowPlacement`). The class name is read once per window and
+  reused by both the filter and the state key.
 - When a window disappears, its last state is recorded in the registry:
   `HKCU\Software\WindowMaximizer` (one DWORD per window key
   `<exe>|<pathHash>|<class>|<title>`, or `<exe>|<pathHash>|<class>` when the
@@ -217,9 +218,11 @@ the dialog writes them. A one-run override for the multi-window settle is
   groups are flushed before the session closes.
 - Window text is read with `SendMessageTimeout` (never `GetWindowText`, which
   blocks forever on a hung window), so a hung window anywhere on the system
-  can never block the watcher. Each window's title is then cached until it
-  renames itself (a name-change event), so a poll only reads titles that
-  changed instead of asking every open app for its title on every pass. (Explorer first shows a generic "File Explorer"
+  can never block the watcher. Each window's title is then cached until that
+  window renames itself (a name-change event), so a poll only reads titles
+  that changed instead of asking every open app for its title on every pass.
+  The rename counter is per window: one chatty app does not invalidate the
+  titles of every other window. (Explorer first shows a generic "File Explorer"
   title, then the folder name; a window whose key changes is re-evaluated
   against the new key so the restore isn't missed.)
 - A window is left alone for a settle delay after it first appears on screen: a
