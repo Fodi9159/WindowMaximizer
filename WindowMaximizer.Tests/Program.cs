@@ -138,6 +138,10 @@ internal static class TestProgram
         ExactNormalWinsOverFallbackMaximizedCheck();
         RecordNameCheck();
         PruneKeyCheck();
+        Check(Program.ShouldWakeForRename(1000, 0), "first rename wakes the watcher");
+        Check(!Program.ShouldWakeForRename(1100, 1000), "a rapid repeat rename is throttled");
+        Check(Program.ShouldWakeForRename(1200, 1000), "a later rename wakes again");
+        Check(!Program.ShouldWakeForRename(1000, 9000), "a backwards clock does not wake");
 
         Console.WriteLine(_failed == 0 ? "All checks passed." : $"{_failed} check(s) failed.");
         return _failed == 0 ? 0 : 1;

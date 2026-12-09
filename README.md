@@ -148,14 +148,19 @@ the dialog writes them. A one-run override for the multi-window settle is
 
 ## How it works
 
-- **Event-driven detection with a polling safety net.** A `SetWinEventHook`
-  wakes the watcher the moment a window is created/shown/hidden/destroyed or
-  toggles maximize/minimize, so restores react within milliseconds. A fallback poll (2 s by default)
-  catches any events Windows drops under load. Idle CPU is
-  ~0.15% of total CPU (measured). The fast placement poll only runs for a couple
-  of seconds after a maximize or an open-restore, not whenever any window happens
-  to be maximized, and the low-level mouse/keyboard hooks that spot a user Restore
-  gesture are installed only during that same short grace.
+- **Event-driven detection with a polling safety net.** Two narrow
+  `SetWinEventHook` registrations wake the watcher the moment a window is
+  created/shown/hidden/destroyed or toggles maximize/minimize, so restores react
+  within milliseconds. Focus, resize and other events in the middle of that
+  range are not subscribed to at all. Only on-screen top-level windows have
+  their placement read on a move event, and repeated renames of one window
+  wake the watcher at most every 200 ms, with a trailing wake for the final
+  title. A fallback poll (2 s by default) catches any events Windows drops
+  under load. Idle CPU is ~0.03% of total CPU (measured), and ~0.06% while a
+  window is renamed 20 times a second. The fast placement poll only runs for a
+  couple of seconds after a maximize or an open-restore, not whenever any
+  window happens to be maximized, and the low-level mouse/keyboard hooks that
+  spot a user Restore gesture are installed only during that same short grace.
 - On each wake it enumerates top-level windows (visible, not cloaked, not owned,
   not tool windows, not on the ignored-class list) and reads each window's
   placement (`GetWindowPlacement`).

@@ -8,6 +8,7 @@ using System.Security.Cryptography;
 using System.Security.Principal;
 using System.Text;
 using System.Text.RegularExpressions;
+using System.Threading;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
@@ -838,7 +839,16 @@ internal static partial class Program
     // the OS reused for a new process.
     private static readonly ConcurrentDictionary<IntPtr, (uint Pid, string Title, int Gen)> TitleCache = new();
     private static int _nameGeneration;             // bumped by NAMECHANGE in the WinEvent callback
+    // Two narrow hooks: create/show/hide/destroy and state/location/name. The old
+    // single hook covered the whole numeric range in between, so focus and resize
+    // events on every window in the system called into us for nothing.
     private static IntPtr _winEventHook;
+    private static IntPtr _winEventStateHook;
+    // Last accepted wake for a renamed window, keyed by handle + process so a
+    // reused handle cannot suppress the new window's first rename.
+    private static readonly ConcurrentDictionary<(IntPtr Hwnd, uint Pid), long> NameWakeAt = new();
+    private const int NameWakeThrottleMs = 200;
+    private static System.Threading.Timer? _nameWakeTimer;
     private static WinEventDelegate? _winEventProc; // kept alive: the OS holds a reference to it
     private static IntPtr _mouseHook;
     private static LowLevelMouseProc? _mouseProc;   // kept alive: the OS holds a reference to it
@@ -954,14 +964,14 @@ internal static partial class Program
         // on this (message-pumping) thread and just signals the watcher thread, so
         // all window logic stays on one thread. The fallback poll covers gaps.
         _wakeEvent = new AutoResetEvent(false);
-        _winEventProc = WinEventProc;
-        _winEventHook = SetWinEventHook(EVENT_OBJECT_CREATE, EVENT_OBJECT_NAMECHANGE,
-            IntPtr.Zero, _winEventProc, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+        // Renames that are throttled still queue the window; this timer gives the
+        // last one a wake so a final title is never left unprocessed (even with all
+        // polls disabled).
+        _nameWakeTimer = new System.Threading.Timer(_ => _wakeEvent?.Set(), null, Timeout.Infinite, Timeout.Infinite);
+        InstallWinEventHooks();
         // The mouse/keyboard hooks are installed by the watcher (SyncRestoreHooks):
         // they only matter during a restore grace, and a system-wide low-level hook
         // on every mouse move and keystroke is real CPU on every user of this PC.
-        if (_winEventHook == IntPtr.Zero)
-            Log("WARNING: SetWinEventHook failed; relying on the fallback poll only");
 
         Application.AddMessageFilter(new DisplayChangeFilter());
 
@@ -977,7 +987,9 @@ internal static partial class Program
         Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
         Application.ApplicationExit += (_, _) =>
         {
-            if (_winEventHook != IntPtr.Zero) { UnhookWinEvent(_winEventHook); _winEventHook = IntPtr.Zero; }
+            UnhookWinEventHooks();
+            _nameWakeTimer?.Dispose();
+            _nameWakeTimer = null;
             if (_mouseHook != IntPtr.Zero) { UnhookWindowsHookEx(_mouseHook); _mouseHook = IntPtr.Zero; }
             if (_keyboardHook != IntPtr.Zero) { UnhookWindowsHookEx(_keyboardHook); _keyboardHook = IntPtr.Zero; }
             if (_notifyIcon != null) { _notifyIcon.Visible = false; _notifyIcon.Dispose(); }
@@ -1218,6 +1230,7 @@ internal static partial class Program
                     {
                         ObservedPlacement.TryRemove(hwnd, out _); // new window, not a reuse of an old reading
                         TitleCache.TryRemove(hwnd, out _);        // and not a reuse of an old title
+                        ForgetNameWakes(hwnd);                    // nor of an old rename throttle
                     }
                     else
                         ObservePlacement(hwnd);
@@ -1250,7 +1263,10 @@ internal static partial class Program
                 // fire this constantly. A maximize->normal transition is different:
                 // wake once so the watcher starts the sustained-normal clock, which
                 // lets a later close be recorded as normal even when polling is off.
-                if (idObject == OBJID_WINDOW)
+                // Only a top-level window that is on screen can be maximized or
+                // restored. A child control moving fires this for every frame of a
+                // drag or animation and has no placement worth reading.
+                if (idObject == OBJID_WINDOW && IsWindowVisible(hwnd) && GetAncestor(hwnd, 2) == hwnd)
                 {
                     bool wasMax = ObservedPlacement.TryGetValue(hwnd, out var before) && before.Maximized;
                     ObservePlacement(hwnd);
@@ -1270,14 +1286,29 @@ internal static partial class Program
                 // Hidden windows are skipped: an app that keeps renaming a hidden helper
                 // window was re-queueing it forever, and every queue item re-arms the
                 // 50ms candidate poll, which pins the watcher at 20 wakes per second.
-                // A rename invalidates the cached title whether or not the window is
-                // visible now (a hidden window can be renamed and then shown).
-                if (idObject == OBJID_WINDOW)
-                    Interlocked.Increment(ref _nameGeneration);
-                if (idObject == OBJID_WINDOW && IsWindowVisible(hwnd))
+                if (idObject != OBJID_WINDOW) break;
+                // A child's own title is not the top-level window's title, so it
+                // must not invalidate every cached title or wake the watcher.
+                if (GetAncestor(hwnd, 2) != hwnd) break;
+                // A hidden window can be renamed and then shown, so its cache entry
+                // is invalidated too; only the wake is skipped while it is hidden.
+                Interlocked.Increment(ref _nameGeneration);
+                if (!IsWindowVisible(hwnd)) break;
+                ShowQueue.Enqueue(hwnd); // cheap: drained on any later wake
+                if (GetWindowThreadProcessId(hwnd, out uint namePid) == 0) break;
+                var nameKey = (Hwnd: hwnd, Pid: namePid);
+                long nowMs = Environment.TickCount64;
+                if (ShouldWakeForRename(nowMs, NameWakeAt.TryGetValue(nameKey, out var last) ? last : 0))
                 {
-                    ShowQueue.Enqueue(hwnd);
+                    NameWakeAt[nameKey] = nowMs;
                     _wakeEvent?.Set();
+                }
+                else
+                {
+                    // Burst of renames: the items are queued, so one trailing wake
+                    // processes all of them, including the final title.
+                    try { _nameWakeTimer?.Change(NameWakeThrottleMs, Timeout.Infinite); }
+                    catch (ObjectDisposedException) { }
                 }
                 break;
             case EVENT_OBJECT_STATECHANGE:
@@ -1729,6 +1760,36 @@ internal static partial class Program
         return CallNextHookEx(_keyboardHook, nCode, wParam, lParam);
     }
 
+    private static void InstallWinEventHooks()
+    {
+        _winEventProc = WinEventProc;
+        uint flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
+        _winEventHook = SetWinEventHook(EVENT_OBJECT_CREATE, EVENT_OBJECT_HIDE,
+            IntPtr.Zero, _winEventProc, 0, 0, flags);
+        _winEventStateHook = SetWinEventHook(EVENT_OBJECT_STATECHANGE, EVENT_OBJECT_NAMECHANGE,
+            IntPtr.Zero, _winEventProc, 0, 0, flags);
+        if (_winEventHook == IntPtr.Zero || _winEventStateHook == IntPtr.Zero)
+            Log("WARNING: SetWinEventHook failed; relying on the fallback poll only");
+    }
+
+    private static void UnhookWinEventHooks()
+    {
+        if (_winEventHook != IntPtr.Zero) { UnhookWinEvent(_winEventHook); _winEventHook = IntPtr.Zero; }
+        if (_winEventStateHook != IntPtr.Zero) { UnhookWinEvent(_winEventStateHook); _winEventStateHook = IntPtr.Zero; }
+    }
+
+    // A rename wakes the watcher only when the previous accepted wake is old
+    // enough. Repeats still queue the window, and a timer gives the last one a
+    // wake, so throttling costs nothing but the redundant wake-ups.
+    internal static bool ShouldWakeForRename(long nowMs, long lastMs, int throttleMs = NameWakeThrottleMs) =>
+        lastMs == 0 || nowMs - lastMs >= throttleMs;
+
+    private static void ForgetNameWakes(IntPtr hwnd)
+    {
+        foreach (var key in NameWakeAt.Keys.ToList())
+            if (key.Hwnd == hwnd) NameWakeAt.TryRemove(key, out _);
+    }
+
     private static void RehookWinEvent()
     {
         // SystemEvents raises PowerModeChanged on its own thread. A low-level
@@ -1741,11 +1802,10 @@ internal static partial class Program
         }
         try
         {
-            if (_winEventHook != IntPtr.Zero) { UnhookWinEvent(_winEventHook); _winEventHook = IntPtr.Zero; }
-            _winEventProc = WinEventProc;
-            _winEventHook = SetWinEventHook(EVENT_OBJECT_CREATE, EVENT_OBJECT_NAMECHANGE,
-                IntPtr.Zero, _winEventProc, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
-            Log(_winEventHook == IntPtr.Zero ? "rehook WinEvent failed" : "rehook WinEvent ok (resume)");
+            UnhookWinEventHooks();
+            InstallWinEventHooks();
+            Log(_winEventHook == IntPtr.Zero || _winEventStateHook == IntPtr.Zero
+                ? "rehook WinEvent failed" : "rehook WinEvent ok (resume)");
         }
         catch (Exception ex) { Log("rehook failed: " + ex.Message); }
     }
@@ -3264,6 +3324,13 @@ internal static partial class Program
                 foreach (var h in visibleSince.Keys.ToList())
                     if (!current.ContainsKey(h))
                         visibleSince.Remove(h);
+                if (Timing.IsEnabled("StateCleanupMs"))
+                {
+                    long nameCutoff = Environment.TickCount64 - Timing.StateCleanupMs;
+                    foreach (var k in NameWakeAt.Keys.ToList())
+                        if (!NameWakeAt.TryGetValue(k, out var at) || at < nameCutoff)
+                            NameWakeAt.TryRemove(k, out _);
+                }
                 foreach (var h in TitleCache.Keys.ToList())
                     if (!current.ContainsKey(h))
                         TitleCache.TryRemove(h, out _);
