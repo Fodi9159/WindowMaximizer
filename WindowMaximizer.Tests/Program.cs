@@ -136,12 +136,77 @@ internal static class TestProgram
 
         DynamicFallbackRecordCheck();
         ExactNormalWinsOverFallbackMaximizedCheck();
+        RecordNameCheck();
+        PruneKeyCheck();
 
         Console.WriteLine(_failed == 0 ? "All checks passed." : $"{_failed} check(s) failed.");
         return _failed == 0 ? 0 : 1;
     }
 
     private const string RegRoot = @"Software\WindowMaximizer";
+
+    // The prune deletes whatever IsRecordName accepts, so the setting values in
+    // the same key must never be accepted as records.
+    private static void RecordNameCheck()
+    {
+        string digest = Program.RegValueName("app|Class|Title");
+        Check(Program.IsRecordName(digest), "a digest is a record name");
+        Check(Program.IsRecordName(digest + ":seen"), "a seen stamp is a record name");
+        Check(Program.RegValueName("app|Class|Title|bounds").Length == 40
+            && Program.IsRecordName(Program.RegValueName("app|Class|Title|bounds")),
+            "a bounds digest is a record name");
+        Check(!Program.IsRecordName("FastPollMs"), "a timer name is not a record name");
+        Check(!Program.IsRecordName("FastPollMsEnabled"), "a timer switch is not a record name");
+        Check(!Program.IsRecordName("StateStamp"), "the prune stamp is not a record name");
+        Check(!Program.IsRecordName("Theme"), "the theme value is not a record name");
+        Check(!Program.IsRecordName(digest.ToUpperInvariant()), "digests are lowercase");
+        Check(!Program.IsRecordName(digest + ":seen:hover"), "a stray suffix is not a record name");
+    }
+
+    // End to end against a scratch key: a stale record and its stamp go, fresh
+    // records stay, a record with no stamp stays, and the setting values beside
+    // them survive.
+    private static void PruneKeyCheck()
+    {
+        const string root = RegRoot + @"\PruneCheck";
+        long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        string stale = Program.RegValueName("stale|Class|Title");
+        string fresh = Program.RegValueName("fresh|Class|Title");
+        string legacy = Program.RegValueName("legacy|Class|Title");
+        try
+        {
+            using (var reg = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(root))
+            {
+                long old = now - 40L * 86400;
+                reg!.SetValue(stale, 1, Microsoft.Win32.RegistryValueKind.DWord);
+                reg.SetValue(stale + ":seen", old, Microsoft.Win32.RegistryValueKind.QWord);
+                reg.SetValue(Program.RegValueName("stale|Class|Title|bounds"), "1,2,3,4",
+                    Microsoft.Win32.RegistryValueKind.String);
+                reg.SetValue(Program.RegValueName("stale|Class|Title|bounds") + ":seen", old,
+                    Microsoft.Win32.RegistryValueKind.QWord);
+                reg.SetValue(fresh, 0, Microsoft.Win32.RegistryValueKind.DWord);
+                reg.SetValue(fresh + ":seen", now, Microsoft.Win32.RegistryValueKind.QWord);
+                reg.SetValue(legacy, 1, Microsoft.Win32.RegistryValueKind.DWord);
+                reg.SetValue("FastPollMs", 200, Microsoft.Win32.RegistryValueKind.DWord);
+            }
+            int removed;
+            using (var reg = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(root, true))
+                removed = Program.PruneKey(reg!, now - 30L * 86400);
+            using (var reg = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(root, true))
+            {
+                Equal(4, removed, "the stale state, its bounds and both stamps are pruned");
+                Check(reg!.GetValue(stale) == null && reg.GetValue(stale + ":seen") == null,
+                    "a record older than the keep time is gone");
+                Check(reg.GetValue(fresh) is int, "a recently used record stays");
+                Check(reg.GetValue(legacy) is int, "a record with no stamp stays");
+                Check(reg.GetValue("FastPollMs") is int, "setting values are never pruned");
+            }
+        }
+        finally
+        {
+            Microsoft.Win32.Registry.CurrentUser.DeleteSubKeyTree(root, false);
+        }
+    }
 
     private static void DynamicFallbackRecordCheck()
     {
@@ -153,7 +218,7 @@ internal static class TestProgram
         string fallbackName = Program.RegValueName(fallback);
         try
         {
-            Program.PersistCloseState(key, true, fallback);
+            Program.PersistCloseState(key, true, fallbackKey: fallback);
             using (var reg = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(RegRoot))
                 Equal(reg!.GetValue(fallbackName) as int?, 1, "a titled close also writes title-independent fallback state");
         }

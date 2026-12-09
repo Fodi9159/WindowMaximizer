@@ -174,7 +174,7 @@ internal static partial class Program
     private static extern short GetAsyncKeyState(int vKey);
 
     [StructLayout(LayoutKind.Sequential)]
-    private struct RECT
+    internal struct RECT
     {
         public int left;
         public int top;
@@ -484,6 +484,10 @@ internal static partial class Program
                 Default = 10000, Min = 0, Max = 60000, Step = 1000,
                 Hint = "How often stale per-window bookkeeping is pruned.",
                 OffHint = "Never prune; state stays until restart." },
+            new() { Name = "RecordKeepDays", Label = "Close record age", Group = "Close grouping (milliseconds)",
+                Default = 30, Min = 1, Max = 365, Step = 1,
+                Hint = "How long an app's close state is kept without a new close.",
+                OffHint = "Never prune; state stays until restart." },
         };
 
         private static readonly Dictionary<string, TimerSpec> ByName =
@@ -518,6 +522,7 @@ internal static partial class Program
         public static int CloseSettleMs => IsEnabled("CloseSettleMs") ? Get("CloseSettleMs") : 0;
         public static int CloseGroupMs => IsEnabled("CloseGroupMs") ? Get("CloseGroupMs") : 0;
         public static int StateCleanupMs => IsEnabled("StateCleanupMs") ? Get("StateCleanupMs") : int.MaxValue;
+        public static int RecordKeepDays => IsEnabled("RecordKeepDays") ? Get("RecordKeepDays") : int.MaxValue;
 
         public static bool IsEnabled(string name)
         {
@@ -837,6 +842,8 @@ internal static partial class Program
     private static long _explicitRestoreAt;         // gesture that itself restores (button, Win+Down)
     private static long _explicitRestoreHwnd;
     private static long _userActionAt;              // last mouse button or key press, any window
+    // When the low-level restore hooks may be removed again (0 = keep them).
+    private static long _restoreHooksOffAt;
     private static long _userActionHwnd;            // window that input went to (0 = none)
     private static volatile bool _displayChanged;   // set by WM_DISPLAYCHANGE on the message pump
     private static volatile bool _fullPassRequested; // show/hide/close: needs a snapshot even with polls off
@@ -943,8 +950,9 @@ internal static partial class Program
         _winEventProc = WinEventProc;
         _winEventHook = SetWinEventHook(EVENT_OBJECT_CREATE, EVENT_OBJECT_NAMECHANGE,
             IntPtr.Zero, _winEventProc, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
-        InstallMouseHook();
-        InstallKeyboardHook();
+        // The mouse/keyboard hooks are installed by the watcher (SyncRestoreHooks):
+        // they only matter during a restore grace, and a system-wide low-level hook
+        // on every mouse move and keystroke is real CPU on every user of this PC.
         if (_winEventHook == IntPtr.Zero)
             Log("WARNING: SetWinEventHook failed; relying on the fallback poll only");
 
@@ -969,6 +977,7 @@ internal static partial class Program
             _trayIcon?.Dispose();
             try { _regRead?.Dispose(); } catch { }
             _regRead = null;
+            FlushLog();
             try { _hiddenForm?.Dispose(); } catch { }
             try { _msgWindow?.DestroyHandle(); } catch { }
         };
@@ -1248,7 +1257,10 @@ internal static partial class Program
                 // Explorer first shows "File Explorer", then the folder name: retry the
                 // immediate restore the moment the title settles instead of waiting for
                 // the next poll, so a reopened maximized folder snaps without flashing.
-                if (idObject == OBJID_WINDOW)
+                // Hidden windows are skipped: an app that keeps renaming a hidden helper
+                // window was re-queueing it forever, and every queue item re-arms the
+                // 50ms candidate poll, which pins the watcher at 20 wakes per second.
+                if (idObject == OBJID_WINDOW && IsWindowVisible(hwnd))
                 {
                     ShowQueue.Enqueue(hwnd);
                     _wakeEvent?.Set();
@@ -1424,6 +1436,58 @@ internal static partial class Program
     // right-click stamps _userRestoreAt. The post-open re-assert then knows the
     // demote was the user's and leaves it alone. Only the first kind is explicit
     // enough to decide a close. No position history is stored.
+    // Windows routes every mouse move and keystroke through this process while the
+    // low-level hooks exist, so they are installed only while a restore grace is
+    // live and removed shortly after. The show/hide/close event that may start a
+    // grace always wakes the watcher, so installing them here adds no latency.
+    private static void SyncRestoreHooks(bool want)
+    {
+        bool installed = _mouseHook != IntPtr.Zero || _keyboardHook != IntPtr.Zero;
+        if (want)
+        {
+            Interlocked.Exchange(ref _restoreHooksOffAt, 0);
+            if (installed) return;
+            var form = _hiddenForm;
+            if (form == null) return;
+            // SetWindowsHookEx must run on a thread with a message pump.
+            if (form.InvokeRequired)
+            {
+                try { form.BeginInvoke(new Action(InstallRestoreHooks)); } catch { }
+                return;
+            }
+            InstallRestoreHooks();
+            return;
+        }
+        if (!installed) return;
+        if (Interlocked.Read(ref _restoreHooksOffAt) == 0)
+        {
+            // Grace just ended: keep listening a moment longer, so a gesture made at
+            // the very end of the window is still seen, then drop the hooks.
+            Interlocked.Exchange(ref _restoreHooksOffAt, Environment.TickCount64 + 2000);
+            return;
+        }
+        if (Environment.TickCount64 < Interlocked.Read(ref _restoreHooksOffAt)) return;
+        var target = _hiddenForm;
+        if (target != null && target.InvokeRequired)
+        {
+            try { target.BeginInvoke(new Action(UninstallRestoreHooks)); } catch { }
+            return;
+        }
+        UninstallRestoreHooks();
+    }
+
+    private static void InstallRestoreHooks()
+    {
+        InstallMouseHook();
+        InstallKeyboardHook();
+    }
+
+    private static void UninstallRestoreHooks()
+    {
+        if (_mouseHook != IntPtr.Zero) { UnhookWindowsHookEx(_mouseHook); _mouseHook = IntPtr.Zero; }
+        if (_keyboardHook != IntPtr.Zero) { UnhookWindowsHookEx(_keyboardHook); _keyboardHook = IntPtr.Zero; }
+    }
+
     private static void InstallMouseHook()
     {
         try
@@ -1514,6 +1578,16 @@ internal static partial class Program
 
     private static void NoteUserAction(IntPtr hwnd)
     {
+        // Called from the low-level hooks on EVERY mouse button and key press. Only
+        // the window that input landed on matters, and that is a top-level window:
+        // skip the window lookup for clicks on child controls (the common case), so
+        // the hook holds up no input while it answers.
+        if (hwnd == IntPtr.Zero)
+        {
+            var hit = GetForegroundWindow();
+            var root = GetAncestor(hit, 2); // GA_ROOT
+            hwnd = root != IntPtr.Zero ? root : hit;
+        }
         Interlocked.Exchange(ref _userActionHwnd, hwnd.ToInt64());
         Interlocked.Exchange(ref _userActionAt, Environment.TickCount64);
     }
@@ -1568,7 +1642,7 @@ internal static partial class Program
                 var info = Marshal.PtrToStructure<MSLLHOOKSTRUCT>(lParam);
                 var pt = new Point(info.pt.x, info.pt.y);
                 if (msg == WM_LBUTTONDOWN || msg == WM_LBUTTONDBLCLK || msg == WM_RBUTTONDOWN)
-                    NoteUserAction(RootAt(pt));
+                    NoteUserAction(IntPtr.Zero); // foreground window; the hook never sees mouse moves
                 if (msg == WM_LBUTTONDOWN || msg == WM_LBUTTONDBLCLK)
                 {
                     var fg = GetForegroundWindow();
@@ -1624,7 +1698,7 @@ internal static partial class Program
                 int msg = (int)wParam;
                 if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN)
                 {
-                    NoteUserAction(GetForegroundWindow());
+                    NoteUserAction(IntPtr.Zero); // foreground window
                     var info = Marshal.PtrToStructure<KBDLLHOOKSTRUCT>(lParam);
                     bool winDown = ((GetAsyncKeyState(VK_LWIN) | GetAsyncKeyState(VK_RWIN)) & 0x8000) != 0;
                     bool altDown = (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
@@ -1657,8 +1731,6 @@ internal static partial class Program
             _winEventProc = WinEventProc;
             _winEventHook = SetWinEventHook(EVENT_OBJECT_CREATE, EVENT_OBJECT_NAMECHANGE,
                 IntPtr.Zero, _winEventProc, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
-            InstallMouseHook();
-            InstallKeyboardHook();
             Log(_winEventHook == IntPtr.Zero ? "rehook WinEvent failed" : "rehook WinEvent ok (resume)");
         }
         catch (Exception ex) { Log("rehook failed: " + ex.Message); }
@@ -2396,6 +2468,10 @@ internal static partial class Program
         // teardown animation, so "last visible state" can lie. Remember when each window
         // was last seen maximized and treat a close within this window as maximized.
         var lastMaximizedAt = new Dictionary<IntPtr, DateTime>();
+        // When each window TRANSITIONED to maximized. lastMaximizedAt is refreshed on
+        // every pass, so it cannot answer "maximized recently"; this is the only thing
+        // that can, and the fast placement poll keys off it.
+        var maximizedSince = new Dictionary<IntPtr, DateTime>();
         // A window that has been maximized at least once since it opened. The
         // restore retry must stop even if the later fast pass misses the max
         // (for example, the user restores it immediately after opening).
@@ -2515,6 +2591,7 @@ internal static partial class Program
         var restoreWarned = new HashSet<IntPtr>(); // windows already warned about a stuck restore
         int tick = 0;
         var nextFull = DateTime.MinValue;
+        var nextPrune = DateTime.MinValue;
         // Full-pass diagnostics for the verbose heartbeat.
         var passStart = DateTime.Now;
         long lastPassMs = 0, maxPassMs = 0;
@@ -2539,14 +2616,32 @@ internal static partial class Program
                 // Fast targeted pass: while any window has a maximized intent, watch
                 // its placement at 100ms so an un-maximize is observed promptly and a
                 // minimized->normal re-activation of an intended window is caught.
-                bool fast = lastMaximizedAt.Count > 0 || intendedMaximized.Count > 0;
+                // Only a RECENT maximize needs it: lastMaximizedAt and intendedMaximized
+                // keep every maximized window until it closes, so keying the poll off
+                // them ran it at 5 Hz all day whenever one window stayed maximized.
+                // A later un-maximize / re-activation arrives as a WinEvent wake.
+                bool fast = false;
+                foreach (var maxAt in maximizedSince.Values)
+                    if (DateTime.Now - maxAt <= reAssertGrace + teardownGrace) { fast = true; break; }
+                // The low-level mouse/keyboard hooks only detect a user gesture made
+                // during a restore grace, so they are installed for that window only
+                // (an open-restore counts too) and removed again after it.
+                bool hooksWanted = fast;
+                foreach (var openedAt in openRestoreAt.Values)
+                    if (DateTime.Now - openedAt <= reAssertGrace + teardownGrace) { hooksWanted = true; break; }
+                SyncRestoreHooks(hooksWanted);
                 // Re-launch re-max only matters while a maximized window exists, so let
                 // the 50ms poller sleep otherwise. Mirrors the same trigger as `fast`.
                 // While any young window is undecided, iterate at the fast rate so its
                 // title settle / visibility race resolves promptly. New windows pending
                 // title settle poll fastest (50ms, brief) so a folder reopen snaps
                 // ms after Explorer sets its title instead of flashing normal.
-                bool candidatePoll = restoreCandidates.Count > 0 && Timing.IsEnabled("CandidatePollMs");
+                // Only a VISIBLE candidate needs the fast recheck: a hidden helper
+                // window that keeps being renamed stays a candidate for the whole
+                // settle window and would otherwise pin the loop at 20 wakes/second
+                // for nothing. When it does appear, its SHOW event wakes the loop.
+                bool candidatePoll = Timing.IsEnabled("CandidatePollMs")
+                    && restoreCandidates.Any(IsWindowVisible);
                 bool fastPoll = (fast || closedAt.Count > 0 || reAppearMax.Count > 0)
                     && Timing.IsEnabled("FastPollMs");
                 int waitMs = candidatePoll ? Timing.CandidatePollMs
@@ -2558,6 +2653,7 @@ internal static partial class Program
                         ? Timing.CandidateFallbackMs
                     : Timeout.Infinite;
                 bool signaled = _wakeEvent?.WaitOne(waitMs) ?? false;
+
                 bool fullDue = DateTime.Now >= nextFull || _fullPassRequested;
 
                 // Immediate restore path: windows that just appeared are restored
@@ -2574,7 +2670,15 @@ internal static partial class Program
                     // No baseline yet: "just appeared" and "was already open" look
                     // the same until the first snapshot runs (see `seeded`).
                     if (!seeded) continue;
-                    if (!restoreCandidates.Contains(shown) || !candidateSince.ContainsKey(shown))
+                    // Age a candidate from its FIRST sighting. A window that keeps
+                    // renaming itself (a temperature label, a clock) fires NAMECHANGE
+                    // forever; resetting the clock on each queue re-armed the 50ms
+                    // poll for as long as that window lived.
+                    bool knownCandidate = candidateSince.TryGetValue(shown, out var candSeen);
+                    if (knownCandidate && !restoreCandidates.Contains(shown)
+                        && DateTime.Now - candSeen > restoreCandidateWindow)
+                        continue; // aged out; do not re-arm it
+                    if (!knownCandidate)
                         candidateSince[shown] = DateTime.Now;
                     if (TryRestoreNow(shown, pendingCloses))
                         restoreCandidates.Add(shown);
@@ -2788,6 +2892,7 @@ internal static partial class Program
                         if (!wasMaximized)
                             arrangedWindows.Add(hwnd); // remember the user closed it normal
                         lastMaximizedAt.Remove(hwnd);
+                        maximizedSince.Remove(hwnd);
                         everMaximized.Remove(hwnd);
                         lastStateAt.Remove(hwnd);
                         intendedMaximized.Remove(hwnd);
@@ -2831,9 +2936,9 @@ internal static partial class Program
                         // group flush still has the last word.
                         var staged = pendingCloses[closeKey];
                         closeFallback[closeKey] = info.FallbackKey;
-                        PersistCloseState(closeKey, staged.Maximized, info.FallbackKey);
-                        if (!staged.Maximized && staged.HasBounds)
-                            PersistNormalBounds(closeKey, staged.Bounds, info.FallbackKey);
+                        PersistCloseState(closeKey, staged.Maximized,
+                            !staged.Maximized && staged.HasBounds ? staged.Bounds : null,
+                            info.FallbackKey);
                         restoreUntil.Remove(closeKey);
                     }
                 }
@@ -2845,9 +2950,8 @@ internal static partial class Program
                     {
                         pendingCloses.Remove(key);
                         closeFallback.Remove(key, out var closeFallbackKey);
-                        RecordClosed(key, pc.Maximized, !HasLiveWindowFor(key, current), closeFallbackKey);
-                        if (!pc.Maximized && pc.HasBounds)
-                            RecordNormalBounds(key, pc.Bounds, closeFallbackKey);
+                        RecordClosed(key, pc.Maximized, !HasLiveWindowFor(key, current),
+                            closeFallbackKey, pc.HasBounds ? pc.Bounds : null);
                     }
                 }
                 if (sessionFlush) SessionFlushDone.Set();
@@ -2870,6 +2974,10 @@ internal static partial class Program
                         if (!previous.ContainsKey(hwnd))
                             openRestoreAt[hwnd] = DateTime.Now; // opened maximized by itself
                         lastMaximizedAt[hwnd] = DateTime.Now;
+                        // Record the transition only, not "still maximized": the fast
+                        // poll must end a couple of seconds after the maximize.
+                        if (!previous.TryGetValue(hwnd, out var prevMaxState) || !prevMaxState.Maximized)
+                            maximizedSince[hwnd] = DateTime.Now;
                         intendedMaximized.Add(hwnd);
                         unMaximizedSince.Remove(hwnd);
                         lastStateAt[hwnd] = (true, DateTime.Now);
@@ -2941,11 +3049,10 @@ internal static partial class Program
                         {
                             pendingCloses.Remove(info.Key);
                             closeFallback.Remove(info.Key, out var closeFallbackKey);
-                            RecordClosed(info.Key, pc.Maximized, !HasLiveWindowFor(info.Key, current), closeFallbackKey);
+                            RecordClosed(info.Key, pc.Maximized, !HasLiveWindowFor(info.Key, current),
+                                closeFallbackKey, pc.HasBounds ? pc.Bounds : null);
                             if (pc.Maximized)
                                 restoreUntil[info.Key] = Timing.RestoreDeadline(); // quick restart: restore now
-                            else if (pc.HasBounds)
-                                RecordNormalBounds(info.Key, pc.Bounds, closeFallbackKey);
                         }
                         else
                             continue; // still settling: don't restore on a stale record yet
@@ -2980,7 +3087,10 @@ internal static partial class Program
                             restoreCandidates.Contains(hwnd)))
                         {
                             restoreCandidates.Add(hwnd);
-                            candidateSince[hwnd] = DateTime.Now;
+                            // First sighting only: the full pass runs again in 2s and
+                            // must not push the age forward each time.
+                            if (!candidateSince.ContainsKey(hwnd))
+                                candidateSince[hwnd] = DateTime.Now;
                         }
                         continue;
                     }
@@ -3093,6 +3203,13 @@ internal static partial class Program
 
                 previous = current;
                 seeded = true;
+                // Once a minute, on the first full pass after the last one, drop the
+                // close records of apps that have not closed a window in a while.
+                if (DateTime.Now >= nextPrune)
+                {
+                    nextPrune = DateTime.Now.AddMilliseconds(MaintenanceMs);
+                    PruneCloseRecords();
+                }
 
                 // Free instance slots for windows that vanished without a full pass
                 // (created and destroyed between polls): a burned slot would drift the
@@ -3109,6 +3226,11 @@ internal static partial class Program
                 foreach (var h in closedAt.Keys.ToList())
                     if (DateTime.Now - closedAt[h] > reopenGrace)
                         closedAt.Remove(h);
+                // maximizedSince only feeds the fast-poll window; entries past it can
+                // never re-arm the poll, so they are dropped with the same rule.
+                foreach (var h in maximizedSince.Keys.ToList())
+                    if (DateTime.Now - maximizedSince[h] > reAssertGrace + teardownGrace)
+                        maximizedSince.Remove(h);
                 foreach (var h in reAppearMax.Keys.ToList())
                     if (DateTime.Now - reAppearMax[h] > reAppearGrace)
                         reAppearMax.Remove(h);
@@ -3311,12 +3433,18 @@ internal static partial class Program
         {
             try
             {
+
                 if (GetWindowThreadProcessId(hwnd, out uint pid) == 0 || pid == (uint)Environment.ProcessId)
                     return false;
                 if (arrangedWindows.Contains(hwnd))
                     return false; // user snapped/moved it: never re-run open-restore
                 if (!IsWindowVisible(hwnd))
                     return true; // not visible yet: keep watching
+                // Only top-level windows are restorable (Snapshot enumerates top-level
+                // only). A child window that repaints its text fires NAMECHANGE and was
+                // queued here forever: it never settles into a snapshot, so its clock
+                // reset every pass and pinned the loop at the 50ms candidate rate.
+                if (GetAncestor(hwnd, 2) != hwnd) return false; // GA_ROOT
                 if (!IsTrackableWindow(hwnd)) return false; // owned dialog, tool window, ignored class
 
                 var cls = GetText(hwnd, GetClassName);
@@ -3952,21 +4080,17 @@ internal static partial class Program
     }
 
     private static void RecordClosed(string key, bool maximized, bool syncShortcut = true,
-        string? fallbackKey = null)
+        string? fallbackKey = null, RECT? bounds = null)
     {
         try
         {
-            using var keyHandle = Registry.CurrentUser.CreateSubKey(RegRoot);
-            string stateName = RegValueName(key);
-            keyHandle.SetValue(stateName, maximized ? 1 : 0, RegistryValueKind.DWord);
-            MarkSeen(keyHandle, stateName);
-            if (fallbackKey != null && fallbackKey != key)
-            {
-                string fallbackName = RegValueName(fallbackKey);
-                keyHandle.SetValue(fallbackName, maximized ? 1 : 0, RegistryValueKind.DWord);
-                MarkSeen(keyHandle, fallbackName);
-            }
-            Log($"closed {key} ({(maximized ? "maximized" : "normal")})");
+            // State and bounds go in one write session (see WriteCloseRecord), and
+            // the "closed <key>" line carries the bounds instead of a second line.
+            WriteCloseRecord(key, maximized, bounds, fallbackKey, boundsLog: false);
+            string boundsText = bounds is RECT rc
+                ? $" bounds {rc.left},{rc.top},{rc.right},{rc.bottom}"
+                : "";
+            Log($"closed {key}{boundsText} ({(maximized ? "maximized" : "normal")})");
             // A shortcut is per app, not per window. Changing it while another
             // window of the same app is still open would make that window's next
             // launch use the wrong state. Only the last live window sets it.
@@ -3986,7 +4110,25 @@ internal static partial class Program
     // Immediate close write (no log, no shortcut sync): the close group is
     // flushed later, and a process/session exit in between must not lose the
     // latest state. The group flush stays authoritative.
-    internal static void PersistCloseState(string key, bool maximized, string? fallbackKey = null)
+    // State (and bounds for a normal close) in one key open and one registry
+    // flush. The close used to write the same record twice - once on the spot and
+    // again when the group settled - and bounds in a third call, so every window
+    // close was 4-8 value writes for the same answer.
+    internal static void PersistCloseState(string key, bool maximized, RECT? bounds = null,
+        string? fallbackKey = null)
+    {
+        try
+        {
+            WriteCloseRecord(key, maximized, bounds, fallbackKey, boundsLog: false);
+        }
+        catch (Exception ex)
+        {
+            Log("close record failed: " + ex.Message);
+        }
+    }
+
+    private static bool WriteCloseRecord(string key, bool maximized, RECT? bounds,
+        string? fallbackKey, bool boundsLog = true)
     {
         try
         {
@@ -4000,45 +4142,89 @@ internal static partial class Program
                 keyHandle.SetValue(fallbackName, maximized ? 1 : 0, RegistryValueKind.DWord);
                 MarkSeen(keyHandle, fallbackName);
             }
-        }
-        catch (Exception ex)
-        {
-            Log("close record failed: " + ex.Message);
-        }
-    }
-
-    private static bool PersistNormalBounds(string key, RECT rc, string? fallbackKey = null)
-    {
-        if (!IsValidNormalRect(rc)) return false;
-        try
-        {
-            using var keyHandle = Registry.CurrentUser.CreateSubKey(RegRoot);
+            // Bounds only describe the normal (restore) position; a maximized close
+            // has none to record.
+            if (bounds is not RECT rc || !IsValidNormalRect(rc)) return true;
+            string raw = $"{rc.left},{rc.top},{rc.right},{rc.bottom}";
             string boundsName = BoundsValueName(key);
-            keyHandle.SetValue(boundsName, $"{rc.left},{rc.top},{rc.right},{rc.bottom}",
-                RegistryValueKind.String);
+            keyHandle.SetValue(boundsName, raw, RegistryValueKind.String);
             MarkSeen(keyHandle, boundsName);
             if (fallbackKey != null && fallbackKey != key)
             {
                 string fallbackBounds = BoundsValueName(fallbackKey);
-                keyHandle.SetValue(fallbackBounds, $"{rc.left},{rc.top},{rc.right},{rc.bottom}",
-                    RegistryValueKind.String);
+                keyHandle.SetValue(fallbackBounds, raw, RegistryValueKind.String);
                 MarkSeen(keyHandle, fallbackBounds);
             }
+            if (boundsLog) Log($"closed {key} bounds {raw} (normal)");
             return true;
         }
         catch (Exception ex)
         {
-            Log("bounds save failed: " + ex.Message);
+            Log("close record failed: " + ex.Message);
             return false;
         }
     }
 
     private static string BoundsValueName(string key) => RegValueName(key + "|bounds");
 
-    private static void RecordNormalBounds(string key, RECT rc, string? fallbackKey = null)
+    // At most once a minute, so an idle walk of the key is not a cost per pass.
+    private const int MaintenanceMs = 60000;
+
+    // Close records are the only thing that grows without a bound: every distinct
+    // app/class/title ever closed leaves a state value, a bounds value and a
+    // ":seen" stamp. A record unused for RecordKeepDays is dropped. Records
+    // written before the stamp existed have none; they cannot be dated, so they
+    // are dropped one full period after their app next closes (that write gives
+    // them a stamp). Nothing here touches the Settings values - see IsRecordName.
+    private static void PruneCloseRecords()
     {
-        if (PersistNormalBounds(key, rc, fallbackKey))
-            Log($"closed {key} bounds {rc.left},{rc.top},{rc.right},{rc.bottom} (normal)");
+        int keepDays = Timing.RecordKeepDays;
+        if (keepDays == int.MaxValue) return;
+        long cutoff = DateTimeOffset.UtcNow.ToUnixTimeSeconds() - keepDays * 86400L;
+        int removed = 0;
+        try
+        {
+            // The cache is opened read-only; a delete needs write access.
+            using var reg = Registry.CurrentUser.OpenSubKey(RegRoot, writable: true);
+            if (reg == null) return;
+            removed = PruneKey(reg, cutoff);
+            if (removed > 0) Log($"pruned {removed} close record(s) unused for {keepDays} day(s)");
+        }
+        catch (Exception ex) { Log("record prune failed: " + ex.Message); }
+    }
+
+    internal static int PruneKey(RegistryKey reg, long cutoff)
+    {
+        int removed = 0;
+        foreach (string name in reg.GetValueNames())
+        {
+            if (!IsRecordName(name) || !IsStaleRecord(reg, name, cutoff)) continue;
+            reg.DeleteValue(name, false);
+            removed++;
+        }
+        return removed;
+    }
+
+    // Record values are the lowercase hex digests of RegValueName (40 chars) and
+    // their ":seen" stamps. Settings names are words, so they never match.
+    internal static bool IsRecordName(string name) => name.EndsWith(SeenSuffix, StringComparison.Ordinal)
+        ? name.Length == 40 + SeenSuffix.Length && IsHex(name.AsSpan(0, 40))
+        : name.Length == 40 && IsHex(name);
+
+    // A record is stale when its own stamp is older than the cutoff. A plain
+    // "|bounds" value is written right after its state value, so its stamp is
+    // fresh whenever the record is in use. A value with no stamp at all stays.
+    private static bool IsStaleRecord(RegistryKey reg, string name, long cutoff)
+    {
+        string stamp = name.EndsWith(SeenSuffix, StringComparison.Ordinal) ? name : SeenValueName(name);
+        return reg.GetValue(stamp) is long seen && seen < cutoff;
+    }
+
+    private static bool IsHex(ReadOnlySpan<char> s)
+    {
+        foreach (char c in s)
+            if (c is not ((>= '0' and <= '9') or (>= 'a' and <= 'f'))) return false;
+        return true;
     }
 
     private static bool TryGetNormalBounds(string key, out RECT rc, string? legacyKey = null)

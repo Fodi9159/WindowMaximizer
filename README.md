@@ -115,6 +115,7 @@ closes; **Cancel** closes without saving (anything already applied stays).
 | Close group settle | 1000 | Quiet time before a close group is written. |
 | Close group maximum | 3000 | Maximum time a close group waits for sibling closes. |
 | State cleanup | 10000 | How often stale per-window bookkeeping is pruned. |
+| Close record age | 30 days | How long an app's close state is kept without a new close. |
 
 Each row has an **On** checkbox. Uncheck it to ignore that timer while testing:
 settle and grace values act as `0` (immediate or disabled), a disabled poll
@@ -135,8 +136,11 @@ process gets the multi-window delay. The ONLYOFFICE "Unpin tab to window" case
 is a multi-window transition: it makes several short-lived windows, and writing
 placement into one of them used to blank the page.
 
-Window records are kept until they are overwritten or you delete them; there
-is no automatic age-based pruning.
+Window records are pruned once a minute: one unused for **Close record age**
+days (default 30) is deleted, together with its position and stamp. Every app
+tracks when its records were last written, so a record still in use stays.
+Records written by an older version carry no stamp; the first time that app
+closes a window it gets one, and the record ages out like the rest from then on.
 
 The registry names are `SettleMs`, `BaseSettleMs`, `CandidatePollMs`, and so on;
 the dialog writes them. A one-run override for the multi-window settle is
@@ -148,7 +152,10 @@ the dialog writes them. A one-run override for the multi-window settle is
   wakes the watcher the moment a window is created/shown/hidden/destroyed or
   toggles maximize/minimize, so restores react within milliseconds. A fallback poll (2 s by default)
   catches any events Windows drops under load. Idle CPU is
-  ~0.15% of total CPU (measured).
+  ~0.15% of total CPU (measured). The fast placement poll only runs for a couple
+  of seconds after a maximize or an open-restore, not whenever any window happens
+  to be maximized, and the low-level mouse/keyboard hooks that spot a user Restore
+  gesture are installed only during that same short grace.
 - On each wake it enumerates top-level windows (visible, not cloaked, not owned,
   not tool windows, not on the ignored-class list) and reads each window's
   placement (`GetWindowPlacement`).
@@ -237,6 +244,11 @@ dotnet build -c Release
 ```
 
 The exe lands at `WindowMaximizer/bin/Release/net10.0-windows/WindowMaximizer.exe`.
+
+To build, check and put it into use in one step, run `deploy.cmd`. It stops
+the scheduled task (the running app is elevated, so `Stop-Process` is refused
+and the exe stays locked), builds, runs the checks, starts the task again and
+fails unless the new process started after the new exe was written.
 
 Run the unit checks with:
 
