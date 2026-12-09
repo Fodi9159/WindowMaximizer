@@ -831,6 +831,13 @@ internal static partial class Program
     // immediate restore (see WatcherLoop). Single writer (the message-pump
     // thread), single reader (the watcher thread).
     private static readonly ConcurrentQueue<IntPtr> ShowQueue = new();
+    // Titles are the only cross-process read in a snapshot (SendMessageTimeout into
+    // each app's UI thread), so each one is kept until its window renames itself.
+    // Gen is the NAMECHANGE counter at the moment the title was read: an entry whose
+    // gen is still current is a title no event has invalidated. Pid guards handles
+    // the OS reused for a new process.
+    private static readonly ConcurrentDictionary<IntPtr, (uint Pid, string Title, int Gen)> TitleCache = new();
+    private static int _nameGeneration;             // bumped by NAMECHANGE in the WinEvent callback
     private static IntPtr _winEventHook;
     private static WinEventDelegate? _winEventProc; // kept alive: the OS holds a reference to it
     private static IntPtr _mouseHook;
@@ -1208,7 +1215,10 @@ internal static partial class Program
                 if (idObject == OBJID_WINDOW)
                 {
                     if (eventType == EVENT_OBJECT_CREATE)
+                    {
                         ObservedPlacement.TryRemove(hwnd, out _); // new window, not a reuse of an old reading
+                        TitleCache.TryRemove(hwnd, out _);        // and not a reuse of an old title
+                    }
                     else
                         ObservePlacement(hwnd);
                     // A window just appeared (CREATE) or became visible (SHOW; windows
@@ -1260,6 +1270,10 @@ internal static partial class Program
                 // Hidden windows are skipped: an app that keeps renaming a hidden helper
                 // window was re-queueing it forever, and every queue item re-arms the
                 // 50ms candidate poll, which pins the watcher at 20 wakes per second.
+                // A rename invalidates the cached title whether or not the window is
+                // visible now (a hidden window can be renamed and then shown).
+                if (idObject == OBJID_WINDOW)
+                    Interlocked.Increment(ref _nameGeneration);
                 if (idObject == OBJID_WINDOW && IsWindowVisible(hwnd))
                 {
                     ShowQueue.Enqueue(hwnd);
@@ -3250,6 +3264,9 @@ internal static partial class Program
                 foreach (var h in visibleSince.Keys.ToList())
                     if (!current.ContainsKey(h))
                         visibleSince.Remove(h);
+                foreach (var h in TitleCache.Keys.ToList())
+                    if (!current.ContainsKey(h))
+                        TitleCache.TryRemove(h, out _);
                 // ObservedPlacement: only a reading younger than maximizeHistory can
                 // decide a close, so older entries (filtered-out tool/owned windows,
                 // a handle whose close was never detected) can never fire - drop them
@@ -3487,7 +3504,7 @@ internal static partial class Program
                 var exe = GetProcessName(pid, out var exePath);
                 if (exe.Equals("unknown.exe", StringComparison.OrdinalIgnoreCase))
                     return false;
-                var title = GetWindowTextSafe(hwnd);
+                var title = CachedWindowTitle(hwnd, pid);
                 // Explorer shows generic "File Explorer" first, then the folder name
                 // (~300-500ms, Explorer internal). For a generic/empty title use the
                 // shell window location (available ms after creation, before the title)
@@ -3774,14 +3791,26 @@ internal static partial class Program
                 // key would merge unrelated windows, so leave it untracked.
                 if (exe.Equals("unknown.exe", StringComparison.OrdinalIgnoreCase))
                     return true;
-                var title = GetWindowTextSafe(hwnd);
-                // A transient empty title read (SendMessageTimeout timing out on a busy
-                // thread) must not collapse the window onto the shared exe|class key: that
-                // would merge it with unrelated windows (and their records). Keep the last
-                // non-empty title we saw for this window instead. Pid-gated so an HWND
-                // value reused by a new process never inherits the old title.
-                if (title.Length == 0 && prev != null && prev.Pid == pid && prev.Title.Length > 0)
-                    title = prev.Title;
+                int nameGen = Volatile.Read(ref _nameGeneration);
+                string title;
+                bool haveCached = TitleCache.TryGetValue(hwnd, out var cached) && cached.Pid == pid;
+                if (haveCached && cached.Gen == nameGen)
+                {
+                    title = cached.Title;
+                }
+                else
+                {
+                    title = GetWindowTextSafe(hwnd);
+                    // A transient empty title read (SendMessageTimeout timing out on a busy
+                    // thread) must not collapse the window onto the shared exe|class key: that
+                    // would merge it with unrelated windows (and their records). Keep the last
+                    // non-empty title we saw for this window instead. Pid-gated so an HWND
+                    // value reused by a new process never inherits the old title.
+                    if (title.Length == 0 && prev != null && prev.Pid == pid && prev.Title.Length > 0)
+                        title = prev.Title;
+                    if (title.Length > 0)
+                        TitleCache[hwnd] = (pid, title, nameGen);
+                }
                 entries.Add((hwnd, pid, exe, exePath, cls, title,
                     BuildBaseKey(exe, cls, title, exePath), maximized, showCmd, normalBounds));
             }
@@ -3882,6 +3911,20 @@ internal static partial class Program
         var sb = new StringBuilder(256);
         getter(hwnd, sb, sb.Capacity);
         return sb.ToString();
+    }
+
+    // Title for repeated reads of the same window (candidate polls, snapshots):
+    // one cached title per window, re-read only when a NAMECHANGE invalidated it.
+    // The cross-process SendMessageTimeout is what makes a snapshot expensive.
+    private static string CachedWindowTitle(IntPtr hwnd, uint pid)
+    {
+        int gen = Volatile.Read(ref _nameGeneration);
+        if (TitleCache.TryGetValue(hwnd, out var cached) && cached.Pid == pid && cached.Gen == gen)
+            return cached.Title;
+        var title = GetWindowTextSafe(hwnd);
+        if (title.Length > 0)
+            TitleCache[hwnd] = (pid, title, gen);
+        return title;
     }
 
     // Bounded replacement for GetWindowText: never blocks on a hung window.

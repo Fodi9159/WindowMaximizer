@@ -212,7 +212,9 @@ the dialog writes them. A one-run override for the multi-window settle is
   groups are flushed before the session closes.
 - Window text is read with `SendMessageTimeout` (never `GetWindowText`, which
   blocks forever on a hung window), so a hung window anywhere on the system
-  can never block the watcher. (Explorer first shows a generic "File Explorer"
+  can never block the watcher. Each window's title is then cached until it
+  renames itself (a name-change event), so a poll only reads titles that
+  changed instead of asking every open app for its title on every pass. (Explorer first shows a generic "File Explorer"
   title, then the folder name; a window whose key changes is re-evaluated
   against the new key so the restore isn't missed.)
 - A window is left alone for a settle delay after it first appears on screen: a
