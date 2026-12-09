@@ -120,6 +120,14 @@ internal static class TestProgram
             "explicit autostart opt-out is respected");
         Check(!Program.ShouldAutoStart(enabled: true, optedOut: false),
             "existing autostart task is left alone");
+        const string goodTask = "<Settings><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>" +
+            "<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>" +
+            "<ExecutionTimeLimit>PT0S</ExecutionTimeLimit></Settings><UserId>S-1-5-21</UserId>";
+        Check(!Program.TaskXmlNeedsRepair(goodTask), "a healthy task is left alone");
+        Check(Program.TaskXmlNeedsRepair(goodTask.Replace("false", "true")),
+            "a battery-kill task is repaired");
+        Check(Program.TaskXmlNeedsRepair(goodTask.Replace("<UserId>S-1-5-21</UserId>", "")),
+            "a task without a user is repaired");
 
         string dynamicA = Program.TitleFallbackKey("browser.exe", "BrowserWindow", "Inbox - Browser",
             @"C:\Apps\browser.exe")!;

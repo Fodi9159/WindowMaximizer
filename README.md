@@ -67,7 +67,9 @@ window of an elevated process.
 Auto-start is implemented as a scheduled task with `RunLevel=HighestAvailable`,
 so at sign-in the app is already elevated, so no UAC prompt, no need to manually
 restart as admin. (The task replaces the old `HKCU\...\Run` value; enabling
-removes the legacy value, and disabling deletes the task.)
+removes the legacy value, and disabling deletes the task.) Checking and healing
+the task reads its XML file directly, so startup does not spawn `schtasks.exe`;
+the tool is only used to create or delete the task.
 
 Headless autostart control (same code path as the menu):
 

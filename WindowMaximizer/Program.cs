@@ -2218,25 +2218,25 @@ internal static partial class Program
         }
     }
 
+    // The task is stored as UTF-16 XML in this file. Reading it directly keeps
+    // the startup check and the autostart query from each spawning schtasks.exe.
+    private static string AutoStartTaskXmlPath =>
+        Path.Combine(Environment.SystemDirectory, "Tasks", AutoStartTaskName);
+
+    internal static bool TaskXmlNeedsRepair(string xml) =>
+        xml.Contains("<DisallowStartIfOnBatteries>true") ||
+        xml.Contains("<StopIfGoingOnBatteries>true") ||
+        xml.Contains("<StopOnIdleEnd>true") ||
+        !xml.Contains("<ExecutionTimeLimit>PT0S") ||
+        !xml.Contains("<UserId>");
+
     private static void EnsureAutoStartTaskHealthy()
     {
         if (!IsAutoStartEnabled()) return;
         try
         {
-            // Read both pipes asynchronously: a hung schtasks must not block
-            // startup forever on ReadToEnd (the old code did exactly that).
-            if (!RunProcess(SchTasksExe, 5000, out string xml, out string err,
-                    "/query", "/tn", AutoStartTaskName, "/xml"))
-            {
-                if (err.Length > 0) Log("task health query failed: " + err.Trim());
-                return;
-            }
-            bool bad = xml.Contains("<DisallowStartIfOnBatteries>true") ||
-                       xml.Contains("<StopIfGoingOnBatteries>true") ||
-                       xml.Contains("<StopOnIdleEnd>true") ||
-                       !xml.Contains("<ExecutionTimeLimit>PT0S") ||
-                       !xml.Contains("<UserId>");
-            if (bad)
+            string xml = File.ReadAllText(AutoStartTaskXmlPath, Encoding.Unicode);
+            if (TaskXmlNeedsRepair(xml))
             {
                 Log("stale task detected (battery/idle kill); repairing");
                 if (SetAutoStart(true)) Log("task repaired");
@@ -2250,7 +2250,7 @@ internal static partial class Program
 
     private static bool IsAutoStartEnabled()
     {
-        if (RunSchTasks("/query", "/tn", AutoStartTaskName))
+        if (File.Exists(AutoStartTaskXmlPath))
             return true;
         // legacy: a Run value from before the scheduled-task switch
         using var key = Registry.CurrentUser.OpenSubKey(RunKeyPath);
@@ -2320,7 +2320,7 @@ internal static partial class Program
                 bool deleted = RunSchTasks("/delete", "/tn", AutoStartTaskName, "/f");
                 // /delete also fails when the task was already absent. Only report
                 // failure when the task still exists afterwards.
-                if (!deleted && RunSchTasks("/query", "/tn", AutoStartTaskName))
+                if (!deleted && File.Exists(AutoStartTaskXmlPath))
                 {
                     Log("autostart: scheduled task could not be deleted");
                     return false;
@@ -2793,10 +2793,13 @@ internal static partial class Program
 
                 if (fast && !fullDue)
                 {
-                    foreach (var hwnd in lastMaximizedAt.Keys.Union(intendedMaximized).ToList())
+                    // lastMaximizedAt is not modified here, so it needs no snapshot.
+                    // intendedMaximized is, so only that set is copied; the Union
+                    // used to allocate a second list every 200 ms for nothing.
+                    void FastPlacementCheck(IntPtr hwnd)
                     {
                         var placement = new WINDOWPLACEMENT { length = Marshal.SizeOf<WINDOWPLACEMENT>() };
-                        if (!GetWindowPlacement(hwnd, ref placement)) continue; // gone; the full pass records the close
+                        if (!GetWindowPlacement(hwnd, ref placement)) return; // gone; the full pass records the close
                         bool maximizedNow = placement.showCmd == SW_SHOWMAXIMIZED ||
                             (placement.showCmd == SW_SHOWMINIMIZED && (placement.flags & WPF_RESTORETOMAXIMIZED) != 0);
                         // rcNormalPosition is the rect the window would restore to,
@@ -2859,6 +2862,11 @@ internal static partial class Program
                         }
                         lastShowCmd[hwnd] = placement.showCmd;
                     }
+                    foreach (var hwnd in lastMaximizedAt.Keys)
+                        FastPlacementCheck(hwnd);
+                    foreach (var hwnd in intendedMaximized.ToList())
+                        if (!lastMaximizedAt.ContainsKey(hwnd))
+                            FastPlacementCheck(hwnd);
                     continue;
                 }
 
