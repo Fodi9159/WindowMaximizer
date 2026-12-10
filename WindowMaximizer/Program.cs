@@ -76,6 +76,9 @@ internal static partial class Program
     private static extern int GetWindowLong(IntPtr hWnd, int nIndex);
 
     [DllImport("user32.dll")]
+    private static extern bool IsIconic(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
     private static extern bool GetWindowPlacement(IntPtr hWnd, ref WINDOWPLACEMENT lpwndpl);
 
     [DllImport("user32.dll")]
@@ -203,6 +206,7 @@ internal static partial class Program
     private const int GWL_STYLE = -16;
     private const int GWL_EXSTYLE = -20;
     private const int WS_MAXIMIZEBOX = 0x00010000;
+    private const int WS_MAXIMIZE = 0x01000000;
     private const int WS_THICKFRAME = 0x00040000;
     private const int WS_EX_TOOLWINDOW = 0x00000080;
     private const int WS_EX_APPWINDOW = 0x00040000;
@@ -406,7 +410,7 @@ internal static partial class Program
                 Hint = "Wait while the app has several windows (e.g. a tab moved to a new window); 0 = immediate.",
                 OffHint = "No settle delay." },
             new() { Name = "CandidatePollMs", Label = "Candidate recheck", Group = "Polling (milliseconds)",
-                Default = 50, Min = 10, Max = 1000, Step = 10,
+                Default = 100, Min = 10, Max = 1000, Step = 10,
                 Hint = "Recheck rate for a just-opened window while its title settles.",
                 OffHint = "Skip this recheck and use the next poll." },
             new() { Name = "FastPollMs", Label = "Fast placement poll", Group = "Polling (milliseconds)",
@@ -851,6 +855,9 @@ internal static partial class Program
     // A window that has renamed since it appeared gets the long title-settle
     // retry window; ordinary windows only need the short placement settle.
     private static readonly ConcurrentDictionary<IntPtr, DateTime> RenamedAt = new();
+    // Windows the watcher is still deciding about. The event callback reads this
+    // so a browser tab change on an old window does not wake the watcher.
+    private static readonly ConcurrentDictionary<IntPtr, byte> ActiveCandidates = new();
     private const int NameWakeThrottleMs = 200;
     private static System.Threading.Timer? _nameWakeTimer;
     private static WinEventDelegate? _winEventProc; // kept alive: the OS holds a reference to it
@@ -1274,8 +1281,20 @@ internal static partial class Program
                 // drag or animation and has no placement worth reading.
                 if (idObject == OBJID_WINDOW && IsWindowVisible(hwnd) && GetAncestor(hwnd, 2) == hwnd)
                 {
-                    bool wasMax = ObservedPlacement.TryGetValue(hwnd, out var before) && before.Maximized;
-                    ObservePlacement(hwnd);
+                    // A move event only needs to know whether the window became
+                    // maximized. Reading the full placement on every frame of a
+                    // drag is the expensive part, so read one style flag first and
+                    // do the full read only when that answer changes. A minimized
+                    // window still needs the full read: "restore to maximized"
+                    // lives in the placement flags, not in the style.
+                    bool hasBefore = ObservedPlacement.TryGetValue(hwnd, out var before);
+                    bool wasMax = hasBefore && before.Maximized;
+                    bool maxNow = (GetWindowLong(hwnd, GWL_STYLE) & WS_MAXIMIZE) != 0;
+                    bool iconic = !maxNow && IsIconic(hwnd);
+                    if (!hasBefore || wasMax != maxNow || iconic)
+                        ObservePlacement(hwnd);
+                    else
+                        ObservedPlacement[hwnd] = (maxNow, before.NormalBounds, DateTime.Now, before.Title);
                     if (ObservedPlacement.TryGetValue(hwnd, out var after) && wasMax != after.Maximized)
                     {
                         // Maximize or restore: refresh the snapshot even when every
@@ -1301,6 +1320,14 @@ internal static partial class Program
                 // is invalidated too; only the wake is skipped while it is hidden.
                 TitleGen.AddOrUpdate(hwnd, 1, (_, gen) => gen + 1);
                 if (!IsWindowVisible(hwnd)) break;
+                // Only a window we are still deciding about needs a wake. An old
+                // window changing a tab or media title is refreshed by the next
+                // poll from the title cache, which this event just invalidated.
+                bool stillDeciding = ActiveCandidates.ContainsKey(hwnd)
+                    || (ObservedPlacement.TryGetValue(hwnd, out var seen)
+                        && DateTime.Now - seen.At <= TimeSpan.FromMilliseconds(
+                            Math.Max(Timing.BaseSettleMs, Timing.SettleMs)));
+                if (!stillDeciding) break;
                 ShowQueue.Enqueue(hwnd); // cheap: drained on any later wake
                 if (GetWindowThreadProcessId(hwnd, out uint namePid) == 0) break;
                 var nameKey = (Hwnd: hwnd, Pid: namePid);
@@ -2760,16 +2787,21 @@ internal static partial class Program
                     if (knownCandidate && !restoreCandidates.Contains(shown)
                         && DateTime.Now - candSeen > CandidateWindowFor(shown))
                     {
+                        ActiveCandidates.TryRemove(shown, out _);
                         RenamedAt.TryRemove(shown, out _); // aged out; do not re-arm it
                         continue;
                     }
                     if (!knownCandidate)
                         candidateSince[shown] = DateTime.Now;
                     if (TryRestoreNow(shown, pendingCloses))
+                    {
                         restoreCandidates.Add(shown);
+                        ActiveCandidates[shown] = 0;
+                    }
                     else
                     {
                         restoreCandidates.Remove(shown);
+                        ActiveCandidates.TryRemove(shown, out _);
                         RenamedAt.TryRemove(shown, out _);
                     }
                 }
@@ -2779,14 +2811,19 @@ internal static partial class Program
                         || DateTime.Now - candSince > CandidateWindowFor(hwnd))
                     {
                         restoreCandidates.Remove(hwnd);
+                        ActiveCandidates.TryRemove(hwnd, out _);
                         RenamedAt.TryRemove(hwnd, out _);
                         continue;
                     }
                     if (TryRestoreNow(hwnd, pendingCloses))
+                    {
                         restoreCandidates.Add(hwnd);
+                        ActiveCandidates[hwnd] = 0;
+                    }
                     else
                     {
                         restoreCandidates.Remove(hwnd);
+                        ActiveCandidates.TryRemove(hwnd, out _);
                         RenamedAt.TryRemove(hwnd, out _);
                     }
                 }
@@ -3353,6 +3390,9 @@ internal static partial class Program
                 foreach (var h in candidateSince.Keys.ToList())
                     if (!restoreCandidates.Contains(h) && !current.ContainsKey(h))
                         candidateSince.Remove(h);
+                foreach (var h in ActiveCandidates.Keys.ToList())
+                    if (!restoreCandidates.Contains(h))
+                        ActiveCandidates.TryRemove(h, out _);
                 foreach (var h in visibleSince.Keys.ToList())
                     if (!current.ContainsKey(h))
                         visibleSince.Remove(h);

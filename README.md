@@ -97,7 +97,7 @@ closes; **Cancel** closes without saving (anything already applied stays).
 | --- | ---: | --- |
 | Single-window settle | 150 | Wait before placing a lone window. `0` writes immediately. |
 | Multi-window settle | 500 | Wait while the process has several windows open. `0` writes immediately. |
-| Candidate recheck | 50 | Recheck rate for a just-opened window while it settles. Short for ordinary windows; only a window that renames gets the long title-settle window. |
+| Candidate recheck | 100 | Recheck rate for a just-opened window while it settles. Short for ordinary windows; only a window that renames gets the long title-settle window. |
 | Fast placement poll | 200 | Placement poll while a maximized window exists. |
 | Full pass poll | 250 | Full-pass rate while a reopen, close or restore is pending. |
 | Fallback safety poll | 2000 | Idle safety-net poll for events the shell hook misses. |
@@ -154,10 +154,12 @@ the dialog writes them. A one-run override for the multi-window settle is
   `SetWinEventHook` registrations wake the watcher the moment a window is
   created/shown/hidden/destroyed or toggles maximize/minimize, so restores react
   within milliseconds. Focus, resize and other events in the middle of that
-  range are not subscribed to at all. Only on-screen top-level windows have
-  their placement read on a move event, and repeated renames of one window
-  wake the watcher at most every 200 ms, with a trailing wake for the final
-  title. A fallback poll (2 s by default) catches any events Windows drops
+  range are not subscribed to at all. On a move event an on-screen top-level
+  window is checked with one small flag; its full position is read only when
+  that flag changes, so dragging costs far less. Repeated renames of one
+  window wake the watcher at most every 200 ms, with a trailing wake for the
+  final title. A window that is already settled does not wake the watcher
+  when a tab or media title changes. A fallback poll (2 s by default) catches any events Windows drops
   under load. Idle CPU is ~0.03% of total CPU (measured), and ~0.06% while a
   window is renamed 20 times a second. The fast placement poll only runs for a
   couple of seconds after a maximize or an open-restore, not whenever any
