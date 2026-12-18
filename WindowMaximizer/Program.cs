@@ -13,23 +13,23 @@ using System.Windows.Forms;
 using Microsoft.Win32;
 
 // WindowMaximizer: remembers whether each top-level window was closed
-// maximized, and re-maximizes it the next time it opens; windows closed
-// normal reopen with their saved position/size. Works for classic
+// maximized, and re-maximizes it the next time it opens. Works for classic
 // Win32 windows and UWP apps (ApplicationFrameHost frame windows).
 //
 // Runs in the system tray. Right-click the icon for the menu: "Start with
-// Windows (elevated)" (creates/removes a logon scheduled task) and "Exit".
-// The app always runs elevated (requireAdministrator in app.manifest).
+// Windows (elevated)" (creates/removes a logon scheduled task), "Timers...",
+// "Theme" and "Exit". The app always runs elevated (requireAdministrator in
+// app.manifest).
 //
 // State is stored per window "key" in HKCU\Software\WindowMaximizer.
-// A window's key is "<exe>|<pathHash>|<class>" (plus "|<title>" for UWP frame
-// windows, which share exe/class across apps, and Explorer windows, which share
-// exe/class across folders - the title is what separates them). The path hash
-// keeps two same-named programs in different folders apart.
+// A window's key is "<exe>|<pathHash>|<class>" (plus "|<title>" when the
+// window has a title, so two Explorer folders or two browsers keep separate
+// state). The path hash keeps two same-named programs in different folders
+// apart.
 //
 // NOTE: window text is read with SendMessageTimeout(SMTO_ABORTIFHUNG) and
-// only for UWP frame and Explorer windows, because plain GetWindowText blocks
-// forever if any window on the system has a hung thread.
+// cached until the window renames, because plain GetWindowText blocks forever
+// if any window on the system has a hung thread.
 
 internal static partial class Program
 {
@@ -122,6 +122,28 @@ internal static partial class Program
     [DllImport("kernel32.dll")]
     private static extern IntPtr OpenProcess(uint dwDesiredAccess, bool bInheritHandle, uint dwProcessId);
 
+    // Memory priority 5 = "normal"; the low value the task scheduler gives a
+    // background run makes Windows trim and page the process during games.
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool SetProcessInformation(IntPtr hProcess, int infoClass, ref MEMORY_PRIORITY_INFORMATION info, int size);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MEMORY_PRIORITY_INFORMATION { public uint MemoryPriority; }
+
+    private const int ProcessMemoryPriority = 0;
+    private const uint MEMORY_PRIORITY_NORMAL = 5;
+
+    private static void RaiseMemoryPriority()
+    {
+        try
+        {
+            var info = new MEMORY_PRIORITY_INFORMATION { MemoryPriority = MEMORY_PRIORITY_NORMAL };
+            using var self = Process.GetCurrentProcess();
+            SetProcessInformation(self.Handle, ProcessMemoryPriority, ref info, Marshal.SizeOf<MEMORY_PRIORITY_INFORMATION>());
+        }
+        catch { }
+    }
+
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
     private static extern bool QueryFullProcessImageName(IntPtr hProcess, uint dwFlags, StringBuilder lpExeName, ref uint lpdwSize);
 
@@ -205,11 +227,8 @@ internal static partial class Program
     private const uint GW_OWNER = 4;
     private const int GWL_STYLE = -16;
     private const int GWL_EXSTYLE = -20;
-    private const int WS_MAXIMIZEBOX = 0x00010000;
     private const int WS_MAXIMIZE = 0x01000000;
-    private const int WS_THICKFRAME = 0x00040000;
     private const int WS_EX_TOOLWINDOW = 0x00000080;
-    private const int WS_EX_APPWINDOW = 0x00040000;
     private const uint DWMWA_CLOAKED = 14;
     private const int SW_SHOWMAXIMIZED = 3;
     private const int SW_SHOWMINIMIZED = 2;
@@ -253,6 +272,36 @@ internal static partial class Program
         public required bool Maximized;
         public required int ShowCmd;
         public required RECT NormalBounds;
+        // The full pass reuses the object for a window it already tracks:
+        // only the placement, class and title are refreshed, the rest is reused.
+        public void RefreshPlacement(bool maximized, int showCmd, RECT normalBounds)
+        {
+            Maximized = maximized;
+            ShowCmd = showCmd;
+            NormalBounds = normalBounds;
+        }
+        public void RefreshClass(string cls)
+        {
+            if (Class == cls) return;
+            Class = cls;
+            InvalidateKeys();
+        }
+        public void RefreshTitle(string title)
+        {
+            if (Title == title) return;
+            Title = title;
+            InvalidateKeys();
+        }
+        private void InvalidateKeys()
+        {
+            _baseKey = null;
+            _fallbackBaseKey = null;
+            _fallbackComputed = false;
+        }
+        // Values from the previous full pass, captured before the refresh above
+        // mutates the shared object in place, so the pass can compare against them.
+        public string? PrevBaseKey;
+        public bool PrevMaximized;
         // Per-window disambiguation: the first live window of a base key is instance
         // 1 (plain key), the second 2, etc. Assigned when the window is first seen
         // and kept until it closes, so z-order churn never swaps identities. A closed
@@ -269,8 +318,8 @@ internal static partial class Program
         // across launches and "closed maximized" restores.
         // ponytail: only strips a 36-char hex GUID, other classes untouched.
         private string? _baseKey;
-        // Exe/Class/Title/ExePath are required and never change, so this is
-        // computed once per window instead of on every access in the hot loops.
+        // Exe/ExePath are fixed; Class/Title change only via RefreshClass/RefreshTitle,
+        // so this is cached instead of recomputed on every access in the hot loops.
         public string BaseKey => _baseKey ??= BuildBaseKey(Exe, Class, Title, ExePath);
         // The old path-free key. Records written before path-aware keys still
         // work: reads fall back to this, then the first close writes the new key.
@@ -281,13 +330,21 @@ internal static partial class Program
         public string LegacyKey => Instance <= 1 ? LegacyBaseKey : $"{LegacyBaseKey}|#{Instance}";
         // A separate record used only when the title-derived key misses. It is
         // never consulted before the exact key, so an explicit normal close
-        // still wins over a fallback written by another window.
+        // still wins over a fallback written by another window. Cached like
+        // BaseKey and invalidated by RefreshClass/RefreshTitle.
+        private string? _fallbackBaseKey;
+        private bool _fallbackComputed;
         public string? FallbackKey
         {
             get
             {
-                string? baseKey = Program.TitleFallbackKey(Exe, Class, Title, ExePath);
-                return baseKey == null ? null : Instance <= 1 ? baseKey : $"{baseKey}|#{Instance}";
+                if (!_fallbackComputed)
+                {
+                    _fallbackBaseKey = Program.TitleFallbackKey(Exe, Class, Title, ExePath);
+                    _fallbackComputed = true;
+                }
+                return _fallbackBaseKey == null ? null
+                    : Instance <= 1 ? _fallbackBaseKey : $"{_fallbackBaseKey}|#{Instance}";
             }
         }
     }
@@ -320,10 +377,17 @@ internal static partial class Program
             : $"{exe}{path}|{stable}|{title}";
     }
 
+    // Paths repeat on every pass and for every window of the same exe, so the
+    // digest is computed once per path. Concurrent anyway: the watcher and the
+    // shortcut-sync worker both call this. ponytail: unbounded dictionary; a
+    // desktop opens a few hundred distinct paths at most.
+    private static readonly ConcurrentDictionary<string, string> PathHashCache = new(StringComparer.Ordinal);
+
     internal static string PathHash(string path)
     {
         string normalized = path.Trim().ToUpperInvariant();
-        return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(normalized)))[..12].ToLowerInvariant();
+        return PathHashCache.GetOrAdd(normalized, static p =>
+            Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(p)))[..12].ToLowerInvariant());
     }
 
     // Titled windows normally use their title as part of their identity. Apps
@@ -357,7 +421,7 @@ internal static partial class Program
     // child windows), and once cleanmgr is initialized it REJECTS external moves
     // outright (SetWindowPos returns TRUE but WM_WINDOWPOSCHANGING is forced to
     // SWP_NOMOVE), so a deferred move would be a no-op anyway. Dialogs are
-    // therefore observe-only: their close position is recorded, but nothing is
+    // therefore observe-only: their close state is recorded, but nothing is
     // ever sent to them. The maximized path still applies (dialogs are almost
     // never maximized, and a maximized record on one means the user explicitly
     // put it there).
@@ -369,8 +433,8 @@ internal static partial class Program
     //
     // Every timing value the watcher uses is a registry setting, not a compiled
     // constant. HKCU\Software\WindowMaximizer holds DWORD millisecond values; the
-    // tray "Timers..." dialog edits all of them. Values are re-read at most once a
-    // second, so a change applies while the app is running.
+    // tray "Timers..." dialog edits all of them. Values are loaded at startup and
+    // saved when the dialog applies a change, so it takes effect live.
     //
     // The two settle values explain the blank-window bug: every app can still be
     // building its native window when Windows first reports it (Win32 dialogs fill
@@ -500,7 +564,6 @@ internal static partial class Program
         private static readonly object Sync = new();
         private static readonly Dictionary<string, int> Values = new(StringComparer.Ordinal);
         private static readonly HashSet<string> Disabled = new(StringComparer.Ordinal);
-        private static long _readAt;
         private static bool _loaded;
         private static volatile int _settleOverride = -1; // --settle, wins over registry
 
@@ -541,8 +604,6 @@ internal static partial class Program
         // Restore attempts never give up. RestoreGiveUpMs is now only the delay
         // before a one-time warning, so a slow or stubborn app can still come
         // back maximized whenever it finally accepts the placement.
-        public static DateTime RestoreDeadline() => DateTime.MaxValue;
-
         public static TimeSpan RestoreWarnAfter =>
             IsEnabled("RestoreGiveUpMs")
                 ? TimeSpan.FromMilliseconds(Get("RestoreGiveUpMs"))
@@ -599,7 +660,6 @@ internal static partial class Program
                         if (on) Disabled.Remove(spec.Name); else Disabled.Add(spec.Name);
                     }
                     _settleOverride = -1; // the tray choice wins over a previous --settle
-                    _readAt = Environment.TickCount64;
                     _loaded = true;
                     Log("timers saved: " + Summary());
                 }
@@ -609,17 +669,16 @@ internal static partial class Program
 
         public static void LogAll()
         {
-            // First load logs the full summary; later calls are a no-op inside the
-            // one-second cache window, so startup does not duplicate the line.
+            // Load once at startup and log the effective values.
             lock (Sync) RefreshLocked();
         }
 
+        // Values are read once at startup and re-read only when Save writes
+        // them; the tray dialog is the only editor. The old one-second cache
+        // re-opened the registry key and read every value once per second.
         private static void RefreshLocked()
         {
-            long now = Environment.TickCount64;
-            if (_loaded && now - _readAt < 1000) return;
-            _readAt = now;
-            bool changed = !_loaded;
+            if (_loaded) return;
             try
             {
                 using var key = Registry.CurrentUser.OpenSubKey(RegRoot);
@@ -628,27 +687,19 @@ internal static partial class Program
                     int v = spec.Default;
                     if (key?.GetValue(spec.Name) is int raw)
                         v = Math.Clamp(raw, spec.Min, spec.Max);
-                    if (!Values.TryGetValue(spec.Name, out int old) || old != v)
-                    {
-                        Values[spec.Name] = v;
-                        changed = true;
-                    }
+                    Values[spec.Name] = v;
                     bool on = !(key?.GetValue(spec.Name + "Enabled") is int e) || e != 0;
-                    if (on == Disabled.Contains(spec.Name))
-                    {
-                        if (on) Disabled.Remove(spec.Name); else Disabled.Add(spec.Name);
-                        changed = true;
-                    }
+                    if (on) Disabled.Remove(spec.Name); else Disabled.Add(spec.Name);
                 }
             }
             catch
             {
-                // Unreadable registry: keep what was loaded (defaults on first use).
+                // Unreadable registry: keep defaults.
                 foreach (var spec in Specs)
                     Values.TryAdd(spec.Name, spec.Default);
             }
             _loaded = true;
-            if (changed) Log("timers: " + Summary());
+            Log("timers: " + Summary());
         }
 
         private static string Summary() =>
@@ -661,8 +712,8 @@ internal static partial class Program
     private static int SettleMs => Timing.SettleMs;
     private static int BaseSettleMs => Timing.BaseSettleMs;
 
-    // Tray editor for every timing value. One modal dialog keeps the UI simple; the
-    // watcher re-reads the values within a second, so no restart is needed.
+    // Tray editor for every timing value. One modal dialog keeps the UI simple;
+    // saving updates the in-memory values, so no restart is needed.
     private static void ShowTimersDialog()
     {
         bool dark = IsDarkEffective();
@@ -733,7 +784,7 @@ internal static partial class Program
         int y = Math.Max(colY[0], colY[1]) + 4;
         controls.Add(new Label
         {
-            Text = "Uncheck On to ignore a timer. Changes apply within a second. 0 = immediate for settle.",
+            Text = "Uncheck On to ignore a timer. Changes apply when saved. 0 = immediate for settle.",
             AutoSize = false,
             Size = new Size(750, 30),
             Location = new Point(14, y),
@@ -883,7 +934,7 @@ internal static partial class Program
     // LOCATIONCHANGE), so a maximize followed by a close before the next poll used
     // to be invisible to the close record and was remembered as "closed normal".
     // Written on the message-pump thread, read on the watcher thread.
-    private static readonly ConcurrentDictionary<IntPtr, (bool Maximized, RECT NormalBounds, DateTime At, string? Title)> ObservedPlacement = new();
+    private static readonly ConcurrentDictionary<IntPtr, (bool Maximized, DateTime At, string? Title)> ObservedPlacement = new();
     private static uint _wmTaskbarCreated;
     private static Form? _hiddenForm;
     private static TaskbarNativeWindow? _msgWindow;
@@ -899,6 +950,7 @@ internal static partial class Program
         try { Application.SetCompatibleTextRenderingDefault(false); } catch { }
 
         bool verbose = args.Contains("--verbose");
+        RaiseMemoryPriority();
 
         // --settle <ms>: one-run override for the multi-window placement settle delay.
         // Mainly for testing; the persistent setting is the SettleMs registry value.
@@ -1076,6 +1128,19 @@ internal static partial class Program
             return 1;
         }
 
+        // The logon task can start us before Explorer's notification area is
+        // ready. Shell_NotifyIcon then drops the icon, and the TaskbarCreated
+        // broadcast cannot reach this elevated process, so nothing re-adds it.
+        // Re-add a couple of times once the shell has settled.
+        _ = Task.Run(async () =>
+        {
+            foreach (int delay in new[] { 2000, 6000 })
+            {
+                await Task.Delay(delay);
+                try { RecreateTrayIcon(); } catch { }
+            }
+        });
+
         Timing.LogAll(); // log the effective timers at startup
         if (Timing.ShellLookupMs > 0)
             StartShellLookupWorker(); // warm Shell.Application off the watcher thread
@@ -1183,7 +1248,7 @@ internal static partial class Program
         themeItem.DropDownItems.Add(darkItem);
 
         // Timers editor: polling intervals, settle delays and timeouts are all
-        // registry values and are picked up by the watcher within a second.
+        // registry values; saving the dialog applies them immediately.
         var timersItem = new ToolStripMenuItem("Timers...")
         {
             ToolTipText = "Polling intervals, settle delays and timeouts",
@@ -1219,9 +1284,9 @@ internal static partial class Program
                 || (wp.showCmd == SW_SHOWMINIMIZED && (wp.flags & WPF_RESTORETOMAXIMIZED) != 0);
             // HIDE/DESTROY is the last moment the title is readable. The snapshot's
             // title can be one poll old, which records a renamed window under the
-            // old name and loses its bounds on reopen.
+            // old name.
             string? title = withTitle ? GetWindowTextSafe(hwnd) : null;
-            ObservedPlacement[hwnd] = (maximized, wp.rcNormalPosition, DateTime.Now, title);
+            ObservedPlacement[hwnd] = (maximized, DateTime.Now, title);
         }
         catch { }
     }
@@ -1291,11 +1356,18 @@ internal static partial class Program
                     bool wasMax = hasBefore && before.Maximized;
                     bool maxNow = (GetWindowLong(hwnd, GWL_STYLE) & WS_MAXIMIZE) != 0;
                     bool iconic = !maxNow && IsIconic(hwnd);
+                    bool maxAfter;
                     if (!hasBefore || wasMax != maxNow || iconic)
+                    {
                         ObservePlacement(hwnd);
+                        maxAfter = ObservedPlacement.TryGetValue(hwnd, out var after) && after.Maximized;
+                    }
                     else
-                        ObservedPlacement[hwnd] = (maxNow, before.NormalBounds, DateTime.Now, before.Title);
-                    if (ObservedPlacement.TryGetValue(hwnd, out var after) && wasMax != after.Maximized)
+                    {
+                        ObservedPlacement[hwnd] = (maxNow, DateTime.Now, before.Title);
+                        maxAfter = maxNow;
+                    }
+                    if (wasMax != maxAfter)
                     {
                         // Maximize or restore: refresh the snapshot even when every
                         // poll is disabled, so a later close is recorded correctly.
@@ -1442,7 +1514,8 @@ internal static partial class Program
         return new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator);
     }
 
-    // Called from the watcher thread when a restore gave up; marshals to the tray.
+    // Called from the watcher thread when a restore has not taken after the
+    // warning delay; marshals the one-time warning to the tray.
     private static void NotifyRestoreFailed(string key)
     {
         try
@@ -1474,9 +1547,16 @@ internal static partial class Program
 
     private static void CreateTrayIcon()
     {
+        // Hide and dispose the old icon before its image is released.
+        if (_notifyIcon != null)
+        {
+            var oldMenu = _notifyIcon.ContextMenuStrip;
+            try { _notifyIcon.Visible = false; _notifyIcon.Dispose(); } catch { }
+            try { oldMenu?.Dispose(); } catch { } // NotifyIcon does not dispose its menu
+            _notifyIcon = null;
+        }
         _trayIcon?.Dispose();
         _trayIcon = LoadIcon();
-        if (_notifyIcon != null) { try { _notifyIcon.Visible = false; _notifyIcon.Dispose(); } catch { } }
         _notifyIcon = new NotifyIcon
         {
             Icon = _trayIcon,
@@ -1595,12 +1675,10 @@ internal static partial class Program
         return root != IntPtr.Zero ? root : hit;
     }
 
-    private static string ClassAt(Point p)
+    private static string ClassName(IntPtr hwnd)
     {
-        var root = RootAt(p);
-        if (root == IntPtr.Zero) return "";
         var sb = new StringBuilder(64);
-        GetClassName(root, sb, sb.Capacity);
+        GetClassName(hwnd, sb, sb.Capacity);
         return sb.ToString();
     }
 
@@ -1726,7 +1804,8 @@ internal static partial class Program
                 {
                     var fg = GetForegroundWindow();
                     var root = RootAt(pt);
-                    bool menu = ClassAt(pt) == "#32768";
+                    string cls = root == IntPtr.Zero ? "" : ClassName(root);
+                    bool menu = cls == "#32768";
                     var target = menu ? fg : root;
                     // A caption button also works on a background window, where
                     // the foreground window is still the previous one: use the
@@ -1741,7 +1820,7 @@ internal static partial class Program
                 {
                     var fg = GetForegroundWindow();
                     var root = RootAt(pt);
-                    string cls = ClassAt(pt);
+                    string cls = root == IntPtr.Zero ? "" : ClassName(root);
                     if (cls == "Shell_TrayWnd" || cls == "Shell_SecondaryTrayWnd")
                         MarkUserRestore(IntPtr.Zero); // taskbar hit: target unknown
                     else if (fg != IntPtr.Zero && cls == "#32768" && IsMaximizedWindow(fg))
@@ -1877,11 +1956,8 @@ internal static partial class Program
         {
             using var key = Registry.CurrentUser.CreateSubKey(RegRoot);
             key.SetValue(ThemeValueName, mode.ToString(), RegistryValueKind.String);
-            // Drop the cached read handle: RecordState caches RegRoot and only
-            // expects DWORD hash values; reopen so a stale handle never hides
-            // the new string value (and vice versa).
-            try { _regRead?.Dispose(); } catch { }
-            _regRead = null;
+            // _regRead stays open: RegistryKey.GetValue reads the live value, and
+            // the watcher thread is using it.
             Log($"theme -> {mode} (effective {(IsDarkEffective() ? "dark" : "light")})");
         }
         catch (Exception ex) { Log("theme save failed: " + ex.Message); }
@@ -1978,9 +2054,6 @@ internal static partial class Program
                 ApplyThemeToItem(item, dark);
             // Round corners + Mica + immersive dark frame for the popup.
             ApplyFluentChrome(menu, dark);
-            foreach (ToolStripItem item in menu.Items)
-                if (item is ToolStripMenuItem mi && mi.HasDropDownItems)
-                    StyleDropDown(mi.DropDown, dark);
         }
         catch { }
     }
@@ -2024,12 +2097,8 @@ internal static partial class Program
             item.Font = FluentFont();
             try { item.Padding = new Padding(10, 5, 10, 5); } catch { }
             try { item.Margin = new Padding(0); } catch { }
-            if (item is ToolStripMenuItem mi)
-            {
-                foreach (ToolStripItem sub in mi.DropDownItems)
-                    ApplyThemeToItem(sub, dark);
-                StyleDropDown(mi.DropDown, dark);
-            }
+            if (item is ToolStripMenuItem mi && mi.HasDropDownItems)
+                StyleDropDown(mi.DropDown, dark); // styles the dropdown and its items
         }
         catch { }
     }
@@ -2160,7 +2229,7 @@ internal static partial class Program
             {
                 if (!e.Item.Enabled) return;
                 bool selected = e.Item.Selected ||
-                    (e.Item is ToolStripMenuItem mi && mi.DropDown.Visible);
+                    (e.Item is ToolStripMenuItem mi && mi.HasDropDownItems && mi.DropDown.Visible);
                 if (!selected) return;
                 var rect = new Rectangle(4, 1, Math.Max(0, e.Item.Width - 8), Math.Max(0, e.Item.Height - 2));
                 if (rect.Width <= 0 || rect.Height <= 0) return;
@@ -2485,85 +2554,28 @@ internal static partial class Program
     private static bool IsValidNormalRect(RECT rc) =>
         rc.right > rc.left && rc.bottom > rc.top;
 
-    private static bool SameRect(RECT a, RECT b) =>
-        a.left == b.left && a.top == b.top && a.right == b.right && a.bottom == b.bottom;
-
-    private static bool IsRectOnScreen(RECT rc)
-    {
-        try
-        {
-            var r = Rectangle.FromLTRB(rc.left, rc.top, rc.right, rc.bottom);
-            foreach (var s in Screen.AllScreens)
-            {
-                try
-                {
-                    if (s.WorkingArea.IntersectsWith(r))
-                        return true;
-                }
-                catch { }
-            }
-            // No screen intersects: after a monitor unplug the saved coords would
-            // land off-screen and strand the window; let the app pick a default.
-            return false;
-        }
-        catch
-        {
-            return true; // screen query failed: don't block the restore
-        }
-    }
-
-    // Restores a normal window's saved position/size WITHOUT stealing focus,
-    // mirroring MaximizeNoSteal. A minimized-from-normal window keeps its
-    // minimized state (only its restore bounds are updated) so we never yank
-    // a minimized window up; a normal window gets its bounds applied.
-    private static void RestoreNormalBoundsNoSteal(IntPtr hwnd, RECT rc)
-    {
-        if (IsDialogClass(GetText(hwnd, GetClassName)))
-            return; // observe-only: see IsDialogClass - any write can blank the dialog
-        if (!IsValidNormalRect(rc) || !IsRectOnScreen(rc))
-            return;
-        var wp = new WINDOWPLACEMENT { length = Marshal.SizeOf<WINDOWPLACEMENT>() };
-        if (!GetWindowPlacement(hwnd, ref wp))
-            return;
-        if (wp.showCmd == SW_SHOWMAXIMIZED)
-            return; // maximized: the maximize path owns this window
-        if (SameRect(wp.rcNormalPosition, rc))
-            return; // already there: avoid flicker
-        if (wp.showCmd == SW_SHOWMINIMIZED)
-        {
-            // Minimized (not from maximized - caller checked): update the bounds
-            // it will restore to, but stay minimized.
-            wp.rcNormalPosition = rc;
-            SetWindowPlacement(hwnd, ref wp);
-            return;
-        }
-        if (wp.showCmd != SW_SHOWNORMAL)
-            return; // hidden/other: leave alone
-        wp.showCmd = SW_SHOWNORMAL;
-        wp.flags = 0;
-        wp.rcNormalPosition = rc;
-        SetWindowPlacement(hwnd, ref wp);
-    }
-
     private static void WatcherLoop(bool verbose)
     {
         var previous = new Dictionary<IntPtr, WinInfo>();
+        // --verbose: last dumped snapshot per window, so a steady desktop writes
+        // nothing and only real changes reach the log.
+        var verboseDump = new Dictionary<IntPtr, string>();
         // Windows already open when the watcher starts are adopted as they are:
         // their record is applied only the next time they open. Restoring them on
         // launch would undo a restore the user made before the app restarted.
         bool seeded = false;
         // ---- main loop ----
-        // key -> when to stop forcing it maximized (a window may fight back during startup)
-        var restoreUntil = new Dictionary<string, DateTime>(StringComparer.Ordinal);
+        // Keys with an open-restore still being forced maximized (a window may
+        // fight back during startup); retrying never times out.
+        var restoreUntil = new HashSet<string>(StringComparer.Ordinal);
         // Per key: when the retry loop last tried to maximize (throttled to 1/s, see
         // the restoreUntil block). Pruned alongside restoreUntil in the sweep below.
         var lastRestoreTry = new Dictionary<string, DateTime>(StringComparer.Ordinal);
         // Closes are grouped per key for a few seconds: an app can close several
         // windows at once (e.g. Win11 Notepad owns several visible "Notepad"
         // windows). The window whose state changed most recently decides the
-        // group's state (see lastStateAt below). Bounds carries that winner's
-        // last normal position/size so a normal close also restores geometry.
-        var pendingCloses = new Dictionary<string, (bool Maximized, DateTime At, DateTime ChangeAt, RECT Bounds, bool HasBounds)>(StringComparer.Ordinal);
+        // group's state (see lastStateAt below).
+        var pendingCloses = new Dictionary<string, (bool Maximized, DateTime At, DateTime ChangeAt, bool Persisted)>(StringComparer.Ordinal);
         // Title-independent key of the window behind each pending close, so the
         // flush writes the fallback slot as well as the exact one.
         var closeFallback = new Dictionary<string, string?>(StringComparer.Ordinal);
@@ -2653,8 +2665,9 @@ internal static partial class Program
         // re-show or fast restart right after closing is never missed).
         var reopenGrace = TimeSpan.FromMilliseconds(Timing.ReopenGraceMs);
         // How long after a window reappeared maximized a self-demote is still
-        // re-maximized. ponytail: 2s fixed; long enough for the sub-second AHK
-        // demote, short enough to not fight a user un-maximizing after reopen.
+        // re-maximized (Reappear grace, 2s default); long enough for the
+        // sub-second AHK demote, short enough to not fight a user un-maximizing
+        // after reopen.
         var reAppearGrace = TimeSpan.FromMilliseconds(Timing.ReappearGraceMs);
         // Full-pass cadence while any window is recently closed: some tray-icon
         // apps re-show their window without a SHOW event reaching us (AHK
@@ -2673,11 +2686,9 @@ internal static partial class Program
         // Per hwnd: the (base key, instance index) assigned at first sight, kept until
         // the window closes or its base key changes (title settle). See WinInfo.Instance.
         var hwndInstance = new Dictionary<IntPtr, (string BaseKey, int Instance)>();
-        // Last known normal position/size per hwnd, updated whenever a window is
-        // seen in a normal (or minimized-from-normal) state. The snapshot only
-        // runs every ~2s, so a move+close inside one interval would otherwise
-        // record a stale rect; the fast pass keeps this fresh at 200ms while
-        // any maximized intent is live.
+        // Last known normal rect per hwnd, used to tell a user drag/resize/snap
+        // from an app demoting a window we meant to keep maximized. Kept fresh
+        // by the fast pass while a maximize intent is live.
         var lastNormalBounds = new Dictionary<IntPtr, RECT>();
         // Windows the user has moved/resized/snapped since they opened. Their
         // open-state record must never reposition or re-maximize them again.
@@ -2695,11 +2706,11 @@ internal static partial class Program
                 || Math.Abs(before.right - normal.right) > slack
                 || Math.Abs(before.bottom - normal.bottom) > slack;
         }
-        // Windows whose normal bounds were already restored after opening (one-shot):
-        // without this the immediate path (re-checked every 50ms for 5s while the
-        // title settles) would fight a user move made right after opening.
-        var boundsRestored = new HashSet<IntPtr>();
         var restoreWarned = new HashSet<IntPtr>(); // windows already warned about a stuck restore
+        // Two snapshot dictionaries swap roles each full pass: previous (last
+        // pass) and snapshotOutput (being built), so neither is reallocated.
+        var snapshotOutput = new Dictionary<IntPtr, WinInfo>();
+        var snapshotEntries = new List<IntPtr>();
         int tick = 0;
         var nextFull = DateTime.MinValue;
         var nextPrune = DateTime.MinValue;
@@ -2711,8 +2722,8 @@ internal static partial class Program
         {
             try
             {
-                // Re-read every pass so a Timers change applies within a second
-                // without restarting the watcher.
+                // Read every pass so a saved Timers change applies without
+                // restarting the watcher.
                 closeGroupWindow = TimeSpan.FromMilliseconds(Timing.CloseGroupMs);
                 settleDelay = TimeSpan.FromMilliseconds(Timing.CloseSettleMs);
                 maximizeHistory = TimeSpan.FromMilliseconds(Timing.MaximizeHistoryMs);
@@ -2761,7 +2772,7 @@ internal static partial class Program
                     : restoreCandidates.Count > 0 && Timing.IsEnabled("CandidateFallbackMs")
                         ? Timing.CandidateFallbackMs
                     : Timeout.Infinite;
-                bool signaled = _wakeEvent?.WaitOne(waitMs) ?? false;
+                _wakeEvent?.WaitOne(waitMs);
 
                 bool fullDue = DateTime.Now >= nextFull || _fullPassRequested;
 
@@ -2840,9 +2851,8 @@ internal static partial class Program
                         bool maximizedNow = placement.showCmd == SW_SHOWMAXIMIZED ||
                             (placement.showCmd == SW_SHOWMINIMIZED && (placement.flags & WPF_RESTORETOMAXIMIZED) != 0);
                         // rcNormalPosition is the rect the window would restore to,
-                        // whether it is maximized or not: keep it fresh so a move+close
-                        // inside one full-pass interval records the right rect, and so
-                        // a snap shows up as a moved restore rect below.
+                        // whether it is maximized or not: keep it fresh so a user
+                        // drag/resize/snap is detected below.
                         bool userArranged = !_displayChanged && !maximizedNow
                             && intendedMaximized.Contains(hwnd)
                             && NormalRectChanged(hwnd, placement.rcNormalPosition);
@@ -2911,7 +2921,8 @@ internal static partial class Program
                 _fullPassRequested = false;
                 bool sessionFlush = _sessionFlushRequested;
                 _sessionFlushRequested = false;
-                var current = Snapshot(previous, hwndInstance);
+                Snapshot(previous, hwndInstance, snapshotEntries, snapshotOutput);
+                var current = snapshotOutput;
 
                 // Monitor configuration changed (resolution change, monitor
                 // plugged/unplugged): Windows shrinks maximized windows or restores
@@ -2940,8 +2951,17 @@ internal static partial class Program
 
                 if (verbose)
                 {
+                    // Only report windows whose identity or maximize state changed
+                    // since the last dump; an unchanged desktop costs no disk write.
                     foreach (var (hwnd, info) in current)
-                        Log($"  open  {hwnd:X} pid={info.Pid} {info.Key} max={info.Maximized}");
+                    {
+                        var seen = $"{info.Pid} {info.Key} {info.Maximized}";
+                        if (verboseDump.TryGetValue(hwnd, out var prior) && prior == seen) continue;
+                        Log($"  open  {hwnd:X} {seen}");
+                        verboseDump[hwnd] = seen;
+                    }
+                    foreach (var h in verboseDump.Keys.Except(current.Keys).ToList())
+                        verboseDump.Remove(h);
                 }
 
                 // Detect windows that closed; stage their state for grouping.
@@ -2970,17 +2990,10 @@ internal static partial class Program
                         // though no pass observed it: record it as maximized instead of
                         // falling back to the stale "normal" reading below.
                         bool observedMax = false;
-                        RECT observedBounds = default;
-                        bool observedHasBounds = false;
                         string? observedTitle = null;
                         if (ObservedPlacement.TryRemove(hwnd, out var obs))
                         {
                             observedTitle = obs.Title;
-                            if (!obs.Maximized && IsValidNormalRect(obs.NormalBounds))
-                            {
-                                observedBounds = obs.NormalBounds;
-                                observedHasBounds = true;
-                            }
                             if (obs.Maximized
                                 && DateTime.Now - obs.At <= maximizeHistory
                                 && (!lastStateAt.TryGetValue(hwnd, out var stObs) || obs.At >= stObs.At))
@@ -3029,8 +3042,6 @@ internal static partial class Program
                             info.Exe, info.Class, info.ExePath);
                         if (titledKey != null && !current.Any(kv => kv.Value.BaseKey == titledKey))
                             closeKey = titledKey;
-                        if (!wasMaximized)
-                            arrangedWindows.Add(hwnd); // remember the user closed it normal
                         lastMaximizedAt.Remove(hwnd);
                         maximizedSince.Remove(hwnd);
                         everMaximized.Remove(hwnd);
@@ -3041,34 +3052,18 @@ internal static partial class Program
                         restoreWarned.Remove(hwnd);
                         unMaximizedSince.Remove(hwnd);
                         openRestoreAt.Remove(hwnd);
-                        boundsRestored.Remove(hwnd);
                         arrangedWindows.Remove(hwnd);
                         closedAt[hwnd] = DateTime.Now;
-                        // Stage the normal position/size for a normal close: prefer the
-                        // fresh fast-pass rect (move+close inside one full interval),
-                        // else the last snapshot's rect. Maximized closes don't stage
-                        // bounds - the maximize path owns the next open.
-                        RECT stagedBounds = default;
-                        bool stagedHasBounds = false;
-                        if (!wasMaximized)
-                        {
-                            if (observedHasBounds)
-                            { stagedBounds = observedBounds; stagedHasBounds = true; }
-                            else if (lastNormalBounds.TryGetValue(hwnd, out var fresh) && IsValidNormalRect(fresh))
-                            { stagedBounds = fresh; stagedHasBounds = true; }
-                            else if (IsValidNormalRect(info.NormalBounds))
-                            { stagedBounds = info.NormalBounds; stagedHasBounds = true; }
-                        }
                         lastNormalBounds.Remove(hwnd);
                         if (pendingCloses.TryGetValue(closeKey, out var pc))
                         {
                             if (changeAt > pc.ChangeAt)
-                                pendingCloses[closeKey] = (wasMaximized, DateTime.Now, changeAt, stagedBounds, stagedHasBounds);
+                                pendingCloses[closeKey] = (wasMaximized, DateTime.Now, changeAt, false);
                             else
-                                pendingCloses[closeKey] = (pc.Maximized, DateTime.Now, pc.ChangeAt, pc.Bounds, pc.HasBounds);
+                                pendingCloses[closeKey] = (pc.Maximized, DateTime.Now, pc.ChangeAt, false);
                         }
                         else
-                            pendingCloses[closeKey] = (wasMaximized, DateTime.Now, changeAt, stagedBounds, stagedHasBounds);
+                            pendingCloses[closeKey] = (wasMaximized, DateTime.Now, changeAt, false);
                         // Persist the group winner at once. The group is flushed up
                         // to CloseGroupMs later, so a process/session exit in that
                         // window would otherwise keep an older "maximized" record
@@ -3076,10 +3071,11 @@ internal static partial class Program
                         // group flush still has the last word.
                         var staged = pendingCloses[closeKey];
                         closeFallback[closeKey] = info.FallbackKey;
-                        PersistCloseState(closeKey, staged.Maximized,
-                            !staged.Maximized && staged.HasBounds ? staged.Bounds : null,
-                            info.FallbackKey);
+                        bool persisted = PersistCloseState(closeKey, staged.Maximized, info.FallbackKey);
+                        if (persisted)
+                            pendingCloses[closeKey] = (staged.Maximized, staged.At, staged.ChangeAt, true);
                         restoreUntil.Remove(closeKey);
+                        restoreUntil.Remove(info.Key); // key may differ after a title change
                     }
                 }
 
@@ -3091,7 +3087,7 @@ internal static partial class Program
                         pendingCloses.Remove(key);
                         closeFallback.Remove(key, out var closeFallbackKey);
                         RecordClosed(key, pc.Maximized, !HasLiveWindowFor(key, current),
-                            closeFallbackKey, pc.HasBounds ? pc.Bounds : null);
+                            closeFallbackKey, skipWrite: pc.Persisted);
                     }
                 }
                 if (sessionFlush) SessionFlushDone.Set();
@@ -3116,7 +3112,7 @@ internal static partial class Program
                         lastMaximizedAt[hwnd] = DateTime.Now;
                         // Record the transition only, not "still maximized": the fast
                         // poll must end a couple of seconds after the maximize.
-                        if (!previous.TryGetValue(hwnd, out var prevMaxState) || !prevMaxState.Maximized)
+                        if (!previous.TryGetValue(hwnd, out var prevMaxState) || !prevMaxState.PrevMaximized)
                             maximizedSince[hwnd] = DateTime.Now;
                         intendedMaximized.Add(hwnd);
                         unMaximizedSince.Remove(hwnd);
@@ -3177,7 +3173,7 @@ internal static partial class Program
                     // registry on every pass for every window.
                     if (!previous.TryGetValue(hwnd, out var prevAdopt)
                         || prevAdopt.Pid != info.Pid
-                        || prevAdopt.BaseKey != info.BaseKey)
+                        || prevAdopt.PrevBaseKey != info.BaseKey)
                     {
                         RenamedAt[hwnd] = DateTime.Now;
                         AdoptLegacyRecord(info.Key, info.LegacyKey);
@@ -3193,9 +3189,9 @@ internal static partial class Program
                             pendingCloses.Remove(info.Key);
                             closeFallback.Remove(info.Key, out var closeFallbackKey);
                             RecordClosed(info.Key, pc.Maximized, !HasLiveWindowFor(info.Key, current),
-                                closeFallbackKey, pc.HasBounds ? pc.Bounds : null);
+                                closeFallbackKey, skipWrite: pc.Persisted);
                             if (pc.Maximized)
-                                restoreUntil[info.Key] = Timing.RestoreDeadline(); // quick restart: restore now
+                                restoreUntil.Add(info.Key); // quick restart: restore now
                         }
                         else
                             continue; // still settling: don't restore on a stale record yet
@@ -3237,7 +3233,7 @@ internal static partial class Program
                         }
                         continue;
                     }
-                    if (restoreUntil.ContainsKey(info.Key))
+                    if (restoreUntil.Contains(info.Key))
                     {
                         if (arrangedWindows.Contains(hwnd) || UserRestored(hwnd))
                         {
@@ -3304,47 +3300,24 @@ internal static partial class Program
                             ? stampSeen : null)
                         && (!previous.ContainsKey(hwnd)
                             || (previous.TryGetValue(hwnd, out var prevNew) && prevNew.Pid != info.Pid)
-                            || IsTitleSettle(hwnd, info.Exe, info.Class, info.BaseKey)
+                            || IsTitleSettle(hwnd, info.BaseKey,
+                                previous.TryGetValue(hwnd, out var prevTitle) ? prevTitle.PrevBaseKey : null)
                             || (closedAt.TryGetValue(hwnd, out var closedWhen) && DateTime.Now - closedWhen <= reopenGrace
                                 && !(lastMaxAssert.TryGetValue(hwnd, out var lastRestored) && DateTime.Now - lastRestored <= reAssertGrace)))
-                        && (RestoreRecordState(info, out _) == 1
-                            // Sibling rule only when this window has no close record
-                            // of its own: an explicit normal close must reopen
-                            // normal, always, even while a sibling stays maximized.
-                            || (RestoreRecordState(info, out _) < 0
-                                && current.Any(kv => kv.Key != hwnd && kv.Value.BaseKey == info.BaseKey
-                                    && (kv.Value.Maximized || intendedMaximized.Contains(kv.Key))))))
+                        && ShouldRestoreForRecord(info, hwnd, current, intendedMaximized))
                     {
-                        restoreUntil[info.Key] = Timing.RestoreDeadline();
+                        restoreUntil.Add(info.Key);
                         Log($"restored {hwnd:X} {info.Key}");
                         lastMaxAssert[hwnd] = DateTime.Now;
                         openRestoreAt[hwnd] = DateTime.Now;
                         MaximizeNoSteal(hwnd);
                     }
-                    // Normal position/size: a window closed normal reopens with its
-                    // saved bounds. A maximized close record takes precedence above,
-                    // so reaching here means "should stay normal".
-                    // Same isNew/reopen gating as the maximize path so a later
-                    // resize by the user is never fought.
-                    else if (!boundsRestored.Contains(hwnd)
-                        && !arrangedWindows.Contains(hwnd)
-                        && (!previous.ContainsKey(hwnd)
-                            || (previous.TryGetValue(hwnd, out var prevNorm) && prevNorm.Pid != info.Pid)
-                            || IsTitleSettle(hwnd, info.Exe, info.Class, info.BaseKey)
-                            || (closedAt.TryGetValue(hwnd, out var closedWhenN) && DateTime.Now - closedWhenN <= reopenGrace
-                                && !(lastMaxAssert.TryGetValue(hwnd, out var lastRestoredN) && DateTime.Now - lastRestoredN <= reAssertGrace)))
-                        && RestoreRecordState(info, out _) == 0
-                        && RestoreNormalBounds(info, out var savedBounds)
-                        && !SameRect(info.NormalBounds, savedBounds))
-                    {
-                        Log($"restored {hwnd:X} {info.Key} bounds {savedBounds.left},{savedBounds.top},{savedBounds.right},{savedBounds.bottom} (normal{(IsDialogClass(info.Class) ? ", observe-only" : "")})");
-                        if (!IsDialogClass(info.Class))
-                            RestoreNormalBoundsNoSteal(hwnd, savedBounds);
-                        boundsRestored.Add(hwnd);
-                    }
                 }
 
-                previous = current;
+                // The snapshot now lives in snapshotOutput; swap so the old
+                // previous dictionary becomes the next pass's output buffer.
+                // `current` stays pointed at this pass's windows for the cleanup below.
+                (previous, snapshotOutput) = (snapshotOutput, previous);
                 seeded = true;
                 // Once a minute, on the first full pass after the last one, drop the
                 // close records of apps that have not closed a window in a while.
@@ -3354,15 +3327,7 @@ internal static partial class Program
                     PruneCloseRecords();
                 }
 
-                // Free instance slots for windows that vanished without a full pass
-                // (created and destroyed between polls): a burned slot would drift the
-                // index upward forever. Windows in `current` keep their assignment.
-                foreach (var h in hwndInstance.Keys.ToList())
-                    if (!current.ContainsKey(h))
-                        hwndInstance.Remove(h);
-                foreach (var h in boundsRestored.ToList())
-                    if (!current.ContainsKey(h))
-                        boundsRestored.Remove(h);
+                // Snapshot already freed instance slots for windows that vanished.
                 foreach (var h in everMaximized.ToList())
                     if (!current.ContainsKey(h))
                         everMaximized.Remove(h);
@@ -3378,7 +3343,7 @@ internal static partial class Program
                     if (DateTime.Now - reAppearMax[h] > reAppearGrace)
                         reAppearMax.Remove(h);
                 foreach (var k in lastRestoreTry.Keys.ToList())
-                    if (!restoreUntil.ContainsKey(k))
+                    if (!restoreUntil.Contains(k))
                         lastRestoreTry.Remove(k);
                 // lastMaxAssert: every read is gated by reAssertGrace, so entries older
                 // than that can never fire - drop them instead of growing forever.
@@ -3463,7 +3428,7 @@ internal static partial class Program
         // tabs, document saves, terminal prompts) are content updates: running the
         // open-restore logic for them would undo a user snap or explicit Restore,
         // because the close record still says "maximized" until the window closes.
-        bool IsTitleSettle(IntPtr hwnd, string exe, string cls, string baseKey)
+        bool IsTitleSettle(IntPtr hwnd, string baseKey, string? previousBaseKey)
         {
             // Any window whose title changes before we have acted on it is treated
             // as still settling into its real title - not just Explorer folders.
@@ -3478,15 +3443,14 @@ internal static partial class Program
                 return false;
             if (lastMaxAssert.ContainsKey(hwnd))
                 return false;
-            return previous.TryGetValue(hwnd, out var old)
-                && old.BaseKey != baseKey;
+            return previousBaseKey != null && previousBaseKey != baseKey;
         }
 
         // The immediate path only decides windows that are opening or reopening.
         // Show/name-change events also fire for windows that are already open, so a
         // known window is re-evaluated only for a recent re-show or Explorer's title
         // settle; otherwise any event could re-maximize a snapped window.
-        bool IsRestoreCandidate(IntPtr hwnd, uint pid, string baseKey, string exe, string cls)
+        bool IsRestoreCandidate(IntPtr hwnd, uint pid, string baseKey)
         {
             if (arrangedWindows.Contains(hwnd))
                 return false; // user snapped/moved it: never re-run open-restore
@@ -3503,7 +3467,7 @@ internal static partial class Program
                 return true;
             if (closedAt.TryGetValue(hwnd, out var closedWhen) && DateTime.Now - closedWhen <= reopenGrace)
                 return true; // re-shown after a close (tray app, quick restart)
-            return IsTitleSettle(hwnd, exe, cls, baseKey);
+            return IsTitleSettle(hwnd, baseKey, old.BaseKey);
         }
 
         // True when the user, not the app, put this window back to normal: a
@@ -3550,8 +3514,8 @@ internal static partial class Program
             // A window the shell demoted long after it opened: re-opening a
             // folder from the desktop re-uses its window and puts it back to
             // normal. Put it back while this window is still the one we last
-            // maximized and WSK did not restore its normal bounds itself.
-            if (!opened && (!intendedMaximized.Contains(hwnd) || boundsRestored.Contains(hwnd)))
+            // maximized.
+            if (!opened && !intendedMaximized.Contains(hwnd))
                 return false;
             var placement = new WINDOWPLACEMENT { length = Marshal.SizeOf<WINDOWPLACEMENT>() };
             if (!GetWindowPlacement(hwnd, ref placement) || placement.showCmd != SW_SHOWNORMAL)
@@ -3592,11 +3556,10 @@ internal static partial class Program
         // settling into a recorded key); false when decided (restored, or skipped
         // for good). Local function: reads pendingCloses on the same thread, so no
         // locking is needed.
-        bool TryRestoreNow(IntPtr hwnd, Dictionary<string, (bool Maximized, DateTime At, DateTime ChangeAt, RECT Bounds, bool HasBounds)> pending)
+        bool TryRestoreNow(IntPtr hwnd, Dictionary<string, (bool Maximized, DateTime At, DateTime ChangeAt, bool Persisted)> pending)
         {
             try
             {
-
                 if (GetWindowThreadProcessId(hwnd, out uint pid) == 0 || pid == (uint)Environment.ProcessId)
                     return false;
                 if (arrangedWindows.Contains(hwnd))
@@ -3680,21 +3643,14 @@ internal static partial class Program
                             else if (erec == 0)
                                 expRestore = false;
                             else
-                            {
-                                expRestore = false;
-                                foreach (var (oh, oinfo) in previous)
-                                {
-                                    if (oh == hwnd || oinfo.BaseKey != expBase) continue;
-                                    if (oinfo.Maximized || intendedMaximized.Contains(oh))
-                                    { expRestore = true; break; }
-                                }
-                            }
+                                expRestore = AnyMaximizedSibling(previous, intendedMaximized, hwnd, expBase);
                         }
                         if (expRestore)
                         {
                             Log($"restored {hwnd:X} {expKey} (immediate, via location for '{expTitle}')");
                             lastMaxAssert[hwnd] = DateTime.Now;
                             openRestoreAt[hwnd] = DateTime.Now;
+                            restoreUntil.Add(expKey); // keep trying if Explorer overrides the first maximize
                             MaximizeNoSteal(hwnd);
                             return false;
                         }
@@ -3718,7 +3674,7 @@ internal static partial class Program
                 if (WasUserRestore(hwnd, firstSeenAt.TryGetValue(hwnd, out var seenAtOpen)
                     ? seenAtOpen : DateTime.Now))
                     return false;
-                if (!IsRestoreCandidate(hwnd, pid, baseKey, exe, cls))
+                if (!IsRestoreCandidate(hwnd, pid, baseKey))
                     return false;
                 var winInfo = new WinInfo
                 {
@@ -3746,74 +3702,32 @@ internal static partial class Program
                     shouldRestore = pc.Maximized;
                 else
                 {
-                    var rec = RestoreRecordState(winInfo, out _);
+                    var rec = RestoreRecordState(winInfo);
                     if (rec < 0)
                     {
                         // No record: a same-folder sibling that is currently maximized
                         // (or wants to be) still means "open maximized" (mirrors the
                         // full pass sibling rule). Otherwise the title may still settle
                         // into a recorded key, so keep watching.
-                        foreach (var (oh, oinfo) in previous)
+                        if (AnyMaximizedSibling(previous, intendedMaximized, hwnd, baseKey))
                         {
-                            if (oh == hwnd || oinfo.BaseKey != baseKey) continue;
-                            if (oinfo.Maximized || intendedMaximized.Contains(oh))
-                            {
-                                Log($"restored {hwnd:X} {key} (immediate, sibling maximized)");
-                                lastMaxAssert[hwnd] = DateTime.Now;
-                                openRestoreAt[hwnd] = DateTime.Now;
-                                restoreUntil[key] = Timing.RestoreDeadline();
-                                MaximizeNoSteal(hwnd);
-                                return false;
-                            }
+                            Log($"restored {hwnd:X} {key} (immediate, sibling maximized)");
+                            lastMaxAssert[hwnd] = DateTime.Now;
+                            openRestoreAt[hwnd] = DateTime.Now;
+                            restoreUntil.Add(key);
+                            MaximizeNoSteal(hwnd);
+                            return false;
                         }
                         return true;
                     }
                     shouldRestore = rec == 1;
                 }
                 if (!shouldRestore)
-                {
-                    // Normal position/size: pending staged bounds win over the
-                    // flushed record (quick restart before the close group
-                    // flushes). Maximized already returned above, so reaching
-                    // here means "should stay normal". One-shot per hwnd: after
-                    // the first restore a user move must win, not be fought
-                    // for the 5s title-settle window. Dialogs are move-only
-                    // (see IsDialogClass), so position alone decides "already
-                    // there" for them.
-                    if (boundsRestored.Contains(hwnd))
-                        return false;
-                    RECT nb = default;
-                    bool hasNb = false;
-                    if (pending.TryGetValue(key, out var pcb) && !pcb.Maximized && pcb.HasBounds)
-                    { nb = pcb.Bounds; hasNb = true; }
-                    else if (RestoreNormalBounds(winInfo, out var rb))
-                    { nb = rb; hasNb = true; }
-                    if (hasNb)
-                    {
-                        bool isDialog = IsDialogClass(cls);
-                        bool alreadyThere = isDialog
-                            ? (placement.rcNormalPosition.left == nb.left && placement.rcNormalPosition.top == nb.top)
-                            : SameRect(placement.rcNormalPosition, nb);
-                        if (alreadyThere)
-                        {
-                            boundsRestored.Add(hwnd);
-                            return false; // already there: no flicker, no log spam
-                        }
-                        if (isDialog)
-                            Log($"skipped {hwnd:X} {key} bounds {nb.left},{nb.top},{nb.right},{nb.bottom} (immediate, dialog observe-only)");
-                        else
-                        {
-                            Log($"restored {hwnd:X} {key} bounds {nb.left},{nb.top},{nb.right},{nb.bottom} (immediate, normal)");
-                            RestoreNormalBoundsNoSteal(hwnd, nb);
-                        }
-                        boundsRestored.Add(hwnd);
-                    }
                     return false;
-                }
                 Log($"restored {hwnd:X} {key} (immediate)");
                 lastMaxAssert[hwnd] = DateTime.Now;
                 openRestoreAt[hwnd] = DateTime.Now;
-                restoreUntil[key] = Timing.RestoreDeadline(); // keep trying if the app overrides the first maximize
+                restoreUntil.Add(key); // keep trying if the app overrides the first maximize
                 MaximizeNoSteal(hwnd);
                 return false;
             }
@@ -3888,18 +3802,23 @@ internal static partial class Program
         return cls.Length > 0 && !IgnoredClasses.Contains(cls);
     }
 
+    // Reuses the entry list, the collection and every WinInfo object from the
+    // previous pass, so a steady desktop allocates nothing per pass. The returned
+    // dictionary is the same instance as `output`; the caller swaps previous and
+    // output so both stay alive with their contents until the next pass.
     private static Dictionary<IntPtr, WinInfo> Snapshot(Dictionary<IntPtr, WinInfo> previous,
-        Dictionary<IntPtr, (string BaseKey, int Instance)> hwndInstance)
+        Dictionary<IntPtr, (string BaseKey, int Instance)> hwndInstance,
+        List<IntPtr> entries, Dictionary<IntPtr, WinInfo> output)
     {
         uint selfPid = (uint)Environment.ProcessId;
+        entries.Clear();
+        output.Clear();
 
-        // Phase 1: enumerate live windows WITHOUT assigning instances. Assignment
+        // Phase 1: enumerate live windows without assigning instances. Assignment
         // needs the full live set first: a window that closed since the last pass
         // must free its slot before a reopened window claims one, or a fast
         // close+reopen within one poll interval lands on |#2 and misses its |#1
         // record (random "forgot" misses).
-        var entries = new List<(IntPtr Hwnd, uint Pid, string Exe, string ExePath, string Class, string Title, string BaseKey, bool Maximized, int ShowCmd, RECT NormalBounds)>();
-
         EnumWindows((hwnd, _) =>
         {
             try
@@ -3923,44 +3842,41 @@ internal static partial class Program
                     normalBounds = placement.rcNormalPosition;
                 }
 
-                // Reuse the exe name for windows we already track: the poll shouldn't
-                // open a Process handle per window per pass.
-                string exe, exePath;
+                // A tracked window (same pid) keeps its WinInfo object: placement,
+                // class and title are the only things that can change while it lives.
+                // Capture the previous values first: the object is shared with the
+                // `previous` dictionary and refreshed in place.
                 if (previous.TryGetValue(hwnd, out var prev) && prev.Pid == pid)
                 {
-                    exe = prev.Exe;
-                    exePath = prev.ExePath;
+                    prev.PrevBaseKey = prev.BaseKey;
+                    prev.PrevMaximized = prev.Maximized;
+                    prev.RefreshClass(cls);
+                    prev.RefreshPlacement(maximized, showCmd, normalBounds);
+                    prev.RefreshTitle(ReadTitleCached(hwnd, pid, prev.Title));
+                    output[hwnd] = prev;
+                    entries.Add(hwnd);
+                    return true;
                 }
-                else
-                {
-                    exe = GetProcessName(pid, out exePath);
-                }
+
+                string exe = GetProcessName(pid, out string exePath);
                 // A protected process gives no path. Sharing one "unknown.exe"
                 // key would merge unrelated windows, so leave it untracked.
                 if (exe.Equals("unknown.exe", StringComparison.OrdinalIgnoreCase))
                     return true;
-                int nameGen = TitleGen.TryGetValue(hwnd, out var gen) ? gen : 0;
-                string title;
-                bool haveCached = TitleCache.TryGetValue(hwnd, out var cached) && cached.Pid == pid;
-                if (haveCached && cached.Gen == nameGen)
+                string title = ReadTitleCached(hwnd, pid, "");
+                output[hwnd] = new WinInfo
                 {
-                    title = cached.Title;
-                }
-                else
-                {
-                    title = GetWindowTextSafe(hwnd);
-                    // A transient empty title read (SendMessageTimeout timing out on a busy
-                    // thread) must not collapse the window onto the shared exe|class key: that
-                    // would merge it with unrelated windows (and their records). Keep the last
-                    // non-empty title we saw for this window instead. Pid-gated so an HWND
-                    // value reused by a new process never inherits the old title.
-                    if (title.Length == 0 && prev != null && prev.Pid == pid && prev.Title.Length > 0)
-                        title = prev.Title;
-                    if (title.Length > 0)
-                        TitleCache[hwnd] = (pid, title, nameGen);
-                }
-                entries.Add((hwnd, pid, exe, exePath, cls, title,
-                    BuildBaseKey(exe, cls, title, exePath), maximized, showCmd, normalBounds));
+                    Pid = pid,
+                    Exe = exe,
+                    ExePath = exePath,
+                    Class = cls,
+                    Title = title,
+                    Maximized = maximized,
+                    ShowCmd = showCmd,
+                    NormalBounds = normalBounds,
+                    Instance = 0, // assigned in phase 3
+                };
+                entries.Add(hwnd);
             }
             catch { }
             return true;
@@ -3968,9 +3884,8 @@ internal static partial class Program
 
         // Phase 2: free slots of windows that are gone before assigning, so a
         // reopened window reclaims its freed slot instead of drifting to |#2.
-        var live = new HashSet<IntPtr>(entries.Select(e => e.Hwnd));
         foreach (var h in hwndInstance.Keys.ToList())
-            if (!live.Contains(h))
+            if (!output.ContainsKey(h))
                 hwndInstance.Remove(h);
 
         // Phase 3: assign. Windows continuing from the last pass keep their slot
@@ -3979,51 +3894,40 @@ internal static partial class Program
         // (made while a dead sibling still occupied its slot) is overridden here for
         // windows not in `previous`, so the full pass is authoritative.
         var takenByBase = new Dictionary<string, HashSet<int>>(StringComparer.Ordinal);
-        foreach (var e in entries)
+        foreach (var hwnd in entries)
         {
-            if (previous.ContainsKey(e.Hwnd)
-                && hwndInstance.TryGetValue(e.Hwnd, out var cur)
-                && cur.BaseKey == e.BaseKey)
+            var info = output[hwnd];
+            if (previous.TryGetValue(hwnd, out var prev)
+                && hwndInstance.TryGetValue(hwnd, out var cur)
+                && cur.BaseKey == info.BaseKey)
             {
-                if (!takenByBase.TryGetValue(e.BaseKey, out var s))
-                    takenByBase[e.BaseKey] = s = new HashSet<int>();
+                if (!takenByBase.TryGetValue(info.BaseKey, out var s))
+                    takenByBase[info.BaseKey] = s = new HashSet<int>();
                 s.Add(cur.Instance);
             }
         }
-        var result = new Dictionary<IntPtr, WinInfo>();
-        foreach (var e in entries)
+        foreach (var hwnd in entries)
         {
+            var info = output[hwnd];
             int instance;
-            if (previous.ContainsKey(e.Hwnd)
-                && hwndInstance.TryGetValue(e.Hwnd, out var cur)
-                && cur.BaseKey == e.BaseKey)
+            if (previous.TryGetValue(hwnd, out var prev)
+                && hwndInstance.TryGetValue(hwnd, out var cur)
+                && cur.BaseKey == info.BaseKey)
             {
                 instance = cur.Instance;
             }
             else
             {
-                if (!takenByBase.TryGetValue(e.BaseKey, out var taken))
-                    takenByBase[e.BaseKey] = taken = new HashSet<int>();
+                if (!takenByBase.TryGetValue(info.BaseKey, out var taken))
+                    takenByBase[info.BaseKey] = taken = new HashSet<int>();
                 instance = 1;
                 while (taken.Contains(instance)) instance++;
                 taken.Add(instance);
             }
-            hwndInstance[e.Hwnd] = (e.BaseKey, instance);
-            result[e.Hwnd] = new WinInfo
-            {
-                Pid = e.Pid,
-                Exe = e.Exe,
-                ExePath = e.ExePath,
-                Class = e.Class,
-                Title = e.Title,
-                Maximized = e.Maximized,
-                ShowCmd = e.ShowCmd,
-                NormalBounds = e.NormalBounds,
-                Instance = instance,
-            };
+            info.Instance = instance;
+            hwndInstance[hwnd] = (info.BaseKey, instance);
         }
-
-        return result;
+        return output;
     }
 
     private static string GetProcessName(uint pid, out string exePath)
@@ -4064,16 +3968,20 @@ internal static partial class Program
     // Title for repeated reads of the same window (candidate polls, snapshots):
     // one cached title per window, re-read only when a NAMECHANGE invalidated it.
     // The cross-process SendMessageTimeout is what makes a snapshot expensive.
-    private static string CachedWindowTitle(IntPtr hwnd, uint pid)
+    // `fallback` is the last known non-empty title: an empty read (a busy thread
+    // timing out) must not collapse a titled window onto the shared exe|class key.
+    private static string ReadTitleCached(IntPtr hwnd, uint pid, string fallback)
     {
         int gen = TitleGen.TryGetValue(hwnd, out var counter) ? counter : 0;
         if (TitleCache.TryGetValue(hwnd, out var cached) && cached.Pid == pid && cached.Gen == gen)
             return cached.Title;
         var title = GetWindowTextSafe(hwnd);
-        if (title.Length > 0)
-            TitleCache[hwnd] = (pid, title, gen);
+        if (title.Length == 0) return fallback;
+        TitleCache[hwnd] = (pid, title, gen);
         return title;
     }
+
+    private static string CachedWindowTitle(IntPtr hwnd, uint pid) => ReadTitleCached(hwnd, pid, "");
 
     // Bounded replacement for GetWindowText: never blocks on a hung window.
     private static string GetWindowTextSafe(IntPtr hwnd)
@@ -4126,18 +4034,8 @@ internal static partial class Program
             if (reg.GetValue(oldName) is not int state) return;
             reg.SetValue(name, state, RegistryValueKind.DWord);
             MarkSeen(reg, name);
-            string boundsName = BoundsValueName(key);
-            string oldBoundsName = BoundsValueName(legacyKey);
-            if (reg.GetValue(boundsName) is not string
-                && reg.GetValue(oldBoundsName) is string bounds)
-            {
-                reg.SetValue(boundsName, bounds, RegistryValueKind.String);
-                MarkSeen(reg, boundsName);
-            }
             reg.DeleteValue(oldName, false);
             reg.DeleteValue(SeenValueName(oldName), false);
-            reg.DeleteValue(oldBoundsName, false);
-            reg.DeleteValue(SeenValueName(oldBoundsName), false);
             Log($"migrated {key} from legacy {legacyKey}");
         }
         catch (Exception ex)
@@ -4163,33 +4061,36 @@ internal static partial class Program
 
     // Exact title state always wins. The title-independent fallback is only
     // consulted when the exact key has never been recorded.
-    private static int RestoreRecordState(WinInfo info, out string recordKey)
+    private static int RestoreRecordState(WinInfo info)
     {
         int exact = RecordState(info.Key, info.LegacyKey);
-        if (exact >= 0 || info.FallbackKey == null)
-        {
-            recordKey = info.Key;
-            return exact;
-        }
-        int fallback = RecordState(info.FallbackKey);
-        recordKey = fallback >= 0 ? info.FallbackKey : info.Key;
-        return fallback;
+        if (exact >= 0 || info.FallbackKey == null) return exact;
+        return RecordState(info.FallbackKey);
     }
 
-    private static bool RestoreNormalBounds(WinInfo info, out RECT bounds)
+    // The record decides, with the sibling fallback used only when this window
+    // has no record of its own: an explicit normal close must reopen normal,
+    // always, even while a sibling stays maximized.
+    private static bool ShouldRestoreForRecord(WinInfo info, IntPtr hwnd,
+        Dictionary<IntPtr, WinInfo> current, HashSet<IntPtr> intendedMaximized)
     {
-        int exact = RecordState(info.Key, info.LegacyKey);
-        if (exact == 0)
-            return TryGetNormalBounds(info.Key, out bounds, info.LegacyKey);
-        if (exact < 0 && info.FallbackKey != null && RecordState(info.FallbackKey) == 0)
-            return TryGetNormalBounds(info.FallbackKey, out bounds);
-        bounds = default;
+        int rec = RestoreRecordState(info);
+        if (rec >= 0) return rec == 1;
+        return AnyMaximizedSibling(current, intendedMaximized, hwnd, info.BaseKey);
+    }
+
+    private static bool AnyMaximizedSibling(Dictionary<IntPtr, WinInfo> windows,
+        HashSet<IntPtr> intendedMaximized, IntPtr hwnd, string baseKey)
+    {
+        foreach (var (h, info) in windows)
+            if (h != hwnd && info.BaseKey == baseKey
+                && (info.Maximized || intendedMaximized.Contains(h)))
+                return true;
         return false;
     }
 
-    // Shared record reader for state and bounds: one open/cache/refresh path
-    // instead of two (RecordState used to duplicate the open logic that
-    // TryGetNormalBoundsCore repeats). Returns null when there is no record.
+    // One open/cache/refresh path for all state reads. Returns null when there
+    // is no record.
     private static object? ReadRegRecord(string valueName, string? legacyName)
     {
         try
@@ -4271,17 +4172,14 @@ internal static partial class Program
     }
 
     private static void RecordClosed(string key, bool maximized, bool syncShortcut = true,
-        string? fallbackKey = null, RECT? bounds = null)
+        string? fallbackKey = null, bool skipWrite = false)
     {
         try
         {
-            // State and bounds go in one write session (see WriteCloseRecord), and
-            // the "closed <key>" line carries the bounds instead of a second line.
-            WriteCloseRecord(key, maximized, bounds, fallbackKey, boundsLog: false);
-            string boundsText = bounds is RECT rc
-                ? $" bounds {rc.left},{rc.top},{rc.right},{rc.bottom}"
-                : "";
-            Log($"closed {key}{boundsText} ({(maximized ? "maximized" : "normal")})");
+            // The immediate close write already stored this group; only shortcut
+            // sync and the log remain for the group flush.
+            if (!skipWrite) WriteCloseRecord(key, maximized, fallbackKey);
+            Log($"closed {key} ({(maximized ? "maximized" : "normal")})");
             // A shortcut is per app, not per window. Changing it while another
             // window of the same app is still open would make that window's next
             // launch use the wrong state. Only the last live window sets it.
@@ -4301,25 +4199,21 @@ internal static partial class Program
     // Immediate close write (no log, no shortcut sync): the close group is
     // flushed later, and a process/session exit in between must not lose the
     // latest state. The group flush stays authoritative.
-    // State (and bounds for a normal close) in one key open and one registry
-    // flush. The close used to write the same record twice - once on the spot and
-    // again when the group settled - and bounds in a third call, so every window
-    // close was 4-8 value writes for the same answer.
-    internal static void PersistCloseState(string key, bool maximized, RECT? bounds = null,
+    internal static bool PersistCloseState(string key, bool maximized,
         string? fallbackKey = null)
     {
         try
         {
-            WriteCloseRecord(key, maximized, bounds, fallbackKey, boundsLog: false);
+            return WriteCloseRecord(key, maximized, fallbackKey);
         }
         catch (Exception ex)
         {
             Log("close record failed: " + ex.Message);
+            return false;
         }
     }
 
-    private static bool WriteCloseRecord(string key, bool maximized, RECT? bounds,
-        string? fallbackKey, bool boundsLog = true)
+    private static bool WriteCloseRecord(string key, bool maximized, string? fallbackKey)
     {
         try
         {
@@ -4332,21 +4226,8 @@ internal static partial class Program
                 string fallbackName = RegValueName(fallbackKey);
                 keyHandle.SetValue(fallbackName, maximized ? 1 : 0, RegistryValueKind.DWord);
                 MarkSeen(keyHandle, fallbackName);
+                TrackExactRecord(keyHandle, fallbackKey, key);
             }
-            // Bounds only describe the normal (restore) position; a maximized close
-            // has none to record.
-            if (bounds is not RECT rc || !IsValidNormalRect(rc)) return true;
-            string raw = $"{rc.left},{rc.top},{rc.right},{rc.bottom}";
-            string boundsName = BoundsValueName(key);
-            keyHandle.SetValue(boundsName, raw, RegistryValueKind.String);
-            MarkSeen(keyHandle, boundsName);
-            if (fallbackKey != null && fallbackKey != key)
-            {
-                string fallbackBounds = BoundsValueName(fallbackKey);
-                keyHandle.SetValue(fallbackBounds, raw, RegistryValueKind.String);
-                MarkSeen(keyHandle, fallbackBounds);
-            }
-            if (boundsLog) Log($"closed {key} bounds {raw} (normal)");
             return true;
         }
         catch (Exception ex)
@@ -4356,14 +4237,38 @@ internal static partial class Program
         }
     }
 
-    private static string BoundsValueName(string key) => RegValueName(key + "|bounds");
+    // Dynamic-title apps leave one exact record per title ever closed. Keep a
+    // bounded set per title-independent key so the registry hive stays small;
+    // older titles then use the app's fallback record.
+    // shortcut: 16 titles per app/instance; a title closed long ago reopens in
+    // the app's latest state rather than its own old state.
+    private const int MaxExactTitles = 16;
+    private static string FallbackTitlesName(string fallbackKey) => RegValueName(fallbackKey) + ":titles";
+
+    internal static void TrackExactRecord(RegistryKey reg, string? fallbackKey, string key)
+    {
+        if (fallbackKey == null || fallbackKey == key) return;
+        string indexName = FallbackTitlesName(fallbackKey);
+        var titles = reg.GetValue(indexName) is string[] saved ? saved.ToList() : new List<string>();
+        titles.Remove(key);
+        titles.Add(key);
+        while (titles.Count > MaxExactTitles)
+        {
+            string old = titles[0];
+            titles.RemoveAt(0);
+            string oldState = RegValueName(old);
+            reg.DeleteValue(oldState, false);
+            reg.DeleteValue(SeenValueName(oldState), false);
+        }
+        reg.SetValue(indexName, titles.ToArray(), RegistryValueKind.MultiString);
+    }
 
     // At most once a minute, so an idle walk of the key is not a cost per pass.
     private const int MaintenanceMs = 60000;
 
     // Close records are the only thing that grows without a bound: every distinct
-    // app/class/title ever closed leaves a state value, a bounds value and a
-    // ":seen" stamp. A record unused for RecordKeepDays is dropped. Records
+    // app/class/title ever closed leaves a state value and a ":seen" stamp. A
+    // record unused for RecordKeepDays is dropped. Records
     // written before the stamp existed have none; they cannot be dated, so they
     // are dropped one full period after their app next closes (that write gives
     // them a stamp). Nothing here touches the Settings values - see IsRecordName.
@@ -4402,9 +4307,8 @@ internal static partial class Program
         ? name.Length == 40 + SeenSuffix.Length && IsHex(name.AsSpan(0, 40))
         : name.Length == 40 && IsHex(name);
 
-    // A record is stale when its own stamp is older than the cutoff. A plain
-    // "|bounds" value is written right after its state value, so its stamp is
-    // fresh whenever the record is in use. A value with no stamp at all stays.
+    // A record is stale when its own stamp is older than the cutoff. A value
+    // with no stamp at all stays.
     private static bool IsStaleRecord(RegistryKey reg, string name, long cutoff)
     {
         string stamp = name.EndsWith(SeenSuffix, StringComparison.Ordinal) ? name : SeenValueName(name);
@@ -4417,37 +4321,4 @@ internal static partial class Program
             if (c is not ((>= '0' and <= '9') or (>= 'a' and <= 'f'))) return false;
         return true;
     }
-
-    private static bool TryGetNormalBounds(string key, out RECT rc, string? legacyKey = null)
-    {
-        if (TryGetNormalBoundsCore(BoundsValueName(key), out rc)) return true;
-        return legacyKey != null && TryGetNormalBoundsCore(BoundsValueName(legacyKey), out rc);
-    }
-
-    private static bool TryGetNormalBoundsCore(string valueName, out RECT rc)
-    {
-        rc = default;
-        try
-        {
-            string? raw = ReadRegRecord(valueName, null) as string;
-            if (string.IsNullOrEmpty(raw))
-                return false;
-            var parts = raw.Split(',');
-            if (parts.Length != 4)
-                return false;
-            if (!int.TryParse(parts[0], out int l) || !int.TryParse(parts[1], out int t)
-                || !int.TryParse(parts[2], out int r) || !int.TryParse(parts[3], out int b))
-                return false;
-            var cand = new RECT { left = l, top = t, right = r, bottom = b };
-            if (!IsValidNormalRect(cand))
-                return false;
-            rc = cand;
-            return true;
-        }
-        catch
-        {
-            return false;
-        }
-    }
-
 }

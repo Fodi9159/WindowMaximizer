@@ -1,12 +1,10 @@
 # WindowMaximizer
 
 A small Windows tray app that remembers whether each window was **closed maximized**
-and re-maximizes it the next time it opens, and remembers the **position/size**
-of windows closed normal. Works for classic Win32 windows
+and re-maximizes it the next time it opens. Works for classic Win32 windows
 (Notepad, Explorer, Chrome, ...) and UWP apps (Calculator, Settings, ...).
 
-Windows closed maximized reopen maximized; windows closed normal reopen with
-their saved position/size. A window that is **minimized from maximized** still counts as
+Windows closed maximized reopen maximized. A window that is **minimized from maximized** still counts as
 maximized, and a new window of an app that has **no close record of its own**
 opens maximized when a sibling of that window is currently maximized (or
 minimized from maximized). An explicit record always wins: a window last closed
@@ -24,8 +22,7 @@ A restore you make yourself stays. The app recognizes a caption button or
 double-click, a drag, Win+Down, Alt+Space, the taskbar/system menu, or any
 input on the window itself, and a window you restored is never put back. A
 demote with no input on the window (the shell re-applying a stored placement)
-is put back while the app still holds a maximize intent for that window and
-the app did not restore its normal bounds itself.
+is put back while the app still holds a maximize intent for that window.
 
 The **Open re-assert window** (2 seconds by default) is the only grace for a
 fresh open: an app that demotes itself while starting (LuaTools/WPF does this
@@ -88,8 +85,9 @@ time and managed-heap size.
 
 Right-click the tray icon and choose **Timers...** to edit every timing value in
 one dialog. All values are milliseconds, stored as DWORDs under
-`HKCU\Software\WindowMaximizer`, and re-read once a second, so changes apply
-without a restart. The dialog clamps each value to a safe range and has a
+`HKCU\Software\WindowMaximizer`. They are loaded at startup and saved when you
+click **Apply** or **OK**, so changes apply without a restart. The dialog clamps
+each value to a safe range and has a
 **Defaults** button. **Apply** saves and keeps the dialog open; **OK** saves and
 closes; **Cancel** closes without saving (anything already applied stays).
 
@@ -139,7 +137,7 @@ is a multi-window transition: it makes several short-lived windows, and writing
 placement into one of them used to blank the page.
 
 Window records are pruned once a minute: one unused for **Close record age**
-days (default 30) is deleted, together with its position and stamp. Every app
+days (default 30) is deleted with its stamp. Every app
 tracks when its records were last written, so a record still in use stays.
 Records written by an older version carry no stamp; the first time that app
 closes a window it gets one, and the record ages out like the rest from then on.
@@ -176,10 +174,7 @@ the dialog writes them. A one-run override for the multi-window settle is
   an exe name (for example two portable builds); records written before it
   existed are moved to the path-aware key the first time a matching window is
   seen, so two same-named executables stop sharing one record after the upgrade.
-  A normal close also records its position/size (`left,top,right,bottom` string
-  under the SHA-1 of `<key>|bounds`), restored with `SetWindowPlacement` on the
-  next open (skipped when off-screen after a monitor change; a minimized window
-  keeps its minimized state). Each titled window gets its own key so two Explorer folders or two Chrome
+  Each titled window gets its own key so two Explorer folders or two Chrome
   windows keep separate state. Per-launch GUID suffixes in window classes are
   stripped first (WPF's `HwndWrapper[App;;<guid>]`, Avalonia's
   `Avalonia-<guid>`), so apps whose class changes on every launch still match
@@ -204,8 +199,7 @@ the dialog writes them. A one-run override for the multi-window settle is
   Explorer folders and UWP apps have no title-independent record, because their
   titles tell separate windows apart.
 - When a window appears whose key was recorded as closed-maximized, it is
-  maximized via `SetWindowPlacement` (no focus steal); when recorded as
-  closed-normal with saved bounds, its position/size is restored. A restore a
+  maximized via `SetWindowPlacement` (no focus steal). A restore a
   window refuses is retried until it sticks. After the restore warning delay, a
   one-time tray notification says the window may run elevated, and retries
   continue. Windows that

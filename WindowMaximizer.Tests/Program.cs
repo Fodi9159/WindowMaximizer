@@ -147,6 +147,7 @@ internal static class TestProgram
         DynamicFallbackRecordCheck();
         ExactNormalWinsOverFallbackMaximizedCheck();
         RecordNameCheck();
+        TitleRecordCacheCheck();
         PruneKeyCheck();
         Check(Program.ShouldWakeForRename(1000, 0), "first rename wakes the watcher");
         Check(!Program.ShouldWakeForRename(1100, 1000), "a rapid repeat rename is throttled");
@@ -166,15 +167,43 @@ internal static class TestProgram
         string digest = Program.RegValueName("app|Class|Title");
         Check(Program.IsRecordName(digest), "a digest is a record name");
         Check(Program.IsRecordName(digest + ":seen"), "a seen stamp is a record name");
-        Check(Program.RegValueName("app|Class|Title|bounds").Length == 40
-            && Program.IsRecordName(Program.RegValueName("app|Class|Title|bounds")),
-            "a bounds digest is a record name");
+
         Check(!Program.IsRecordName("FastPollMs"), "a timer name is not a record name");
         Check(!Program.IsRecordName("FastPollMsEnabled"), "a timer switch is not a record name");
         Check(!Program.IsRecordName("StateStamp"), "the prune stamp is not a record name");
         Check(!Program.IsRecordName("Theme"), "the theme value is not a record name");
         Check(!Program.IsRecordName(digest.ToUpperInvariant()), "digests are lowercase");
         Check(!Program.IsRecordName(digest + ":seen:hover"), "a stray suffix is not a record name");
+        Check(!Program.IsRecordName(digest + ":titles"), "a title index is not a record name");
+    }
+
+    // Dynamic-title apps must not leave one permanent registry value per title.
+    private static void TitleRecordCacheCheck()
+    {
+        const string root = RegRoot + @"\TitleCacheCheck";
+        string fallbackKey = "cacheapp.exe|Class|" + Guid.NewGuid().ToString("N");
+        try
+        {
+            using (var reg = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(root))
+            {
+                for (int i = 0; i < 20; i++)
+                {
+                    string key = $"cacheapp.exe|Class|title{i}";
+                    reg!.SetValue(Program.RegValueName(key), i % 2, Microsoft.Win32.RegistryValueKind.DWord);
+                    Program.TrackExactRecord(reg!, fallbackKey, key);
+                }
+                var names = reg!.GetValueNames();
+                Equal(names.Length, 17, "exact title records are capped at 16 plus one index");
+                Check(!names.Contains(Program.RegValueName("cacheapp.exe|Class|title0")),
+                    "the oldest title record is removed");
+                Check(names.Contains(Program.RegValueName("cacheapp.exe|Class|title19")),
+                    "the newest title record stays");
+            }
+        }
+        finally
+        {
+            Microsoft.Win32.Registry.CurrentUser.DeleteSubKeyTree(root, false);
+        }
     }
 
     // End to end against a scratch key: a stale record and its stamp go, fresh
@@ -194,10 +223,7 @@ internal static class TestProgram
                 long old = now - 40L * 86400;
                 reg!.SetValue(stale, 1, Microsoft.Win32.RegistryValueKind.DWord);
                 reg.SetValue(stale + ":seen", old, Microsoft.Win32.RegistryValueKind.QWord);
-                reg.SetValue(Program.RegValueName("stale|Class|Title|bounds"), "1,2,3,4",
-                    Microsoft.Win32.RegistryValueKind.String);
-                reg.SetValue(Program.RegValueName("stale|Class|Title|bounds") + ":seen", old,
-                    Microsoft.Win32.RegistryValueKind.QWord);
+
                 reg.SetValue(fresh, 0, Microsoft.Win32.RegistryValueKind.DWord);
                 reg.SetValue(fresh + ":seen", now, Microsoft.Win32.RegistryValueKind.QWord);
                 reg.SetValue(legacy, 1, Microsoft.Win32.RegistryValueKind.DWord);
@@ -208,7 +234,7 @@ internal static class TestProgram
                 removed = Program.PruneKey(reg!, now - 30L * 86400);
             using (var reg = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(root, true))
             {
-                Equal(4, removed, "the stale state, its bounds and both stamps are pruned");
+                Equal(2, removed, "the stale state and its stamp are pruned");
                 Check(reg!.GetValue(stale) == null && reg.GetValue(stale + ":seen") == null,
                     "a record older than the keep time is gone");
                 Check(reg.GetValue(fresh) is int, "a recently used record stays");
@@ -274,28 +300,25 @@ internal static class TestProgram
         string legacy = "testmig-" + id + "|Class";
         string name = Program.RegValueName(key);
         string oldName = Program.RegValueName(legacy);
-        string boundsName = Program.RegValueName(key + "|bounds");
-        string oldBoundsName = Program.RegValueName(legacy + "|bounds");
+
         try
         {
             using (var reg = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(RegRoot))
             {
                 reg!.SetValue(oldName, 1, Microsoft.Win32.RegistryValueKind.DWord);
-                reg.SetValue(oldBoundsName, "10,20,300,200", Microsoft.Win32.RegistryValueKind.String);
             }
             Program.AdoptLegacyRecord(key, legacy);
             using (var reg = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(RegRoot))
             {
                 Equal(reg!.GetValue(name) as int?, 1, "legacy record moves to the path key");
                 Check(reg.GetValue(oldName) == null, "migrated legacy state is removed");
-                Equal(reg.GetValue(boundsName) as string, "10,20,300,200", "legacy bounds move with the state");
-                Check(reg.GetValue(oldBoundsName) == null, "migrated legacy bounds are removed");
+
             }
         }
         finally
         {
             using var reg = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(RegRoot);
-            foreach (string value in new[] { name, oldName, boundsName, oldBoundsName })
+            foreach (string value in new[] { name, oldName })
                 reg?.DeleteValue(value, false);
         }
     }

@@ -55,10 +55,13 @@ internal static partial class Program {
         {
             _logWriter?.Dispose();
             _logWriter = null;
-            if (_logPath != null) File.Move(_logPath, _logPath + ".old", overwrite: true);
+            if (_logPath != null)
+            {
+                File.Move(_logPath, _logPath + ".old", overwrite: true);
+                _logWritten = 0;
+            }
         }
         catch { }
-        _logWritten = 0;
     }
 
     private static bool EnsureLogWriter()

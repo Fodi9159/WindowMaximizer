@@ -85,7 +85,7 @@ function Clear-State([string]$exe, [string]$exePath, [string]$cls, [string]$titl
     $new = "$exe|$ph|$cls|$title"
     $old = "$exe|$cls|$title"
     foreach ($key in @($new, $old)) {
-        foreach ($name in @((Get-RegName $key), (Get-RegName ($key + "|bounds")))) {
+        foreach ($name in @((Get-RegName $key))) {
             Remove-ItemProperty HKCU:\Software\WindowMaximizer -Name $name -ErrorAction SilentlyContinue
             Remove-ItemProperty HKCU:\Software\WindowMaximizer -Name ($name + ":seen") -ErrorAction SilentlyContinue
         }
