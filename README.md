@@ -79,7 +79,10 @@ Activity is logged to `WindowMaximizer.log` in `%LOCALAPPDATA%` (falls back to
 the exe's folder if that isn't writable). At 2 MB the log is rotated to
 `WindowMaximizer.log.old`; one old file is kept. `--verbose` logs every
 window every poll plus a periodic heartbeat with window count, watcher-pass
-time and managed-heap size.
+time and managed-heap size. Uncheck **Write log file** in the tray menu to
+turn logging off completely (stored as DWORD `Logging` = 0 under
+`HKCU\Software\WindowMaximizer`; no log file is opened or written while off).
+The log is diagnostic only; the app does not read it.
 
 ### Timers
 

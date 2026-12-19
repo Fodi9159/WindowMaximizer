@@ -144,6 +144,14 @@ internal static class TestProgram
         Check(Program.TitleFallbackKey("app.exe", "Class", "", @"C:\Apps\app.exe") == null,
             "untitled windows do not use dynamic-title fallback");
 
+        var work = new Program.RECT { left = 0, top = 0, right = 1536, bottom = 816 };
+        Check(Program.RectFillsWorkArea(new Program.RECT { left = -7, top = -7, right = 1543, bottom = 823 }, work),
+            "maximized rect with border overhang fills work area");
+        Check(!Program.RectFillsWorkArea(new Program.RECT { left = 287, top = 71, right = 1327, bottom = 791 }, work),
+            "stuck pseudo-maximized rect does not count as maximized");
+        Check(!Program.RectFillsWorkArea(new Program.RECT { left = -200, top = -200, right = 1800, bottom = 1100 }, work),
+            "rect far larger than the work area is rejected");
+
         DynamicFallbackRecordCheck();
         ExactNormalWinsOverFallbackMaximizedCheck();
         RecordNameCheck();

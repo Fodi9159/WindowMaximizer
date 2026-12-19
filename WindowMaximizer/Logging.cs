@@ -1,7 +1,14 @@
 using System.Text;
+using Microsoft.Win32;
 
 internal static partial class Program {
     // ---- Logging ----
+
+    // Logging can be switched off from the tray menu. The setting is a DWORD
+    // "Logging" under RegRoot (missing = on), and off really means no file
+    // writes: Log returns before touching the writer.
+    private static volatile bool _loggingEnabled = true;
+    private const string LoggingValueName = "Logging";
 
     private static readonly object LogLock = new();
     private static string? _logPath;
@@ -15,6 +22,7 @@ internal static partial class Program {
 
     private static void Log(string line)
     {
+        if (!_loggingEnabled) return;
         try
         {
             lock (LogLock)
@@ -96,6 +104,48 @@ internal static partial class Program {
 
     private const long LogCapBytes = 2 * 1024 * 1024;
     private const long LogFlushMs = 3000;
+
+    private static bool ReadLoggingSetting()
+    {
+        try
+        {
+            using var key = Registry.CurrentUser.OpenSubKey(RegRoot);
+            return !(key?.GetValue(LoggingValueName) is int v && v == 0);
+        }
+        catch { return true; }
+    }
+
+    // Live toggle from the tray menu. Turning off releases the file handle so
+    // nothing touches the disk afterwards; turning on starts a fresh writer.
+    private static void SetLoggingEnabled(bool on)
+    {
+        if (on == _loggingEnabled) return;
+        if (on)
+        {
+            _loggingEnabled = true;
+            Log("logging -> on");
+        }
+        else
+        {
+            Log("logging -> off");
+            _loggingEnabled = false;
+        }
+        try
+        {
+            using var key = Registry.CurrentUser.CreateSubKey(RegRoot);
+            key.SetValue(LoggingValueName, on ? 1 : 0, RegistryValueKind.DWord);
+        }
+        catch { }
+        if (!on)
+        {
+            lock (LogLock)
+            {
+                try { _logWriter?.Flush(); } catch { }
+                try { _logWriter?.Dispose(); } catch { }
+                _logWriter = null;
+            }
+        }
+    }
 
     private static string? ResolveLogPath()
     {

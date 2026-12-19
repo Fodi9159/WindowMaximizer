@@ -67,6 +67,23 @@ internal static partial class Program
     private static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
 
     [DllImport("user32.dll")]
+    private static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint flags);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern bool GetMonitorInfo(IntPtr hMonitor, ref MONITORINFO lpmi);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MONITORINFO
+    {
+        public int cbSize;
+        public RECT rcMonitor;
+        public RECT rcWork;
+        public uint dwFlags;
+    }
+
+    private const uint MONITOR_DEFAULTTONEAREST = 2;
+
+    [DllImport("user32.dll")]
     private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
 
     [DllImport("user32.dll")]
@@ -950,6 +967,7 @@ internal static partial class Program
         try { Application.SetCompatibleTextRenderingDefault(false); } catch { }
 
         bool verbose = args.Contains("--verbose");
+        _loggingEnabled = ReadLoggingSetting();
         RaiseMemoryPriority();
 
         // --settle <ms>: one-run override for the multi-window placement settle delay.
@@ -1255,12 +1273,22 @@ internal static partial class Program
         };
         timersItem.Click += (_, _) => ShowTimersDialog();
 
+        // Log file switch: off means no log file is opened or written at all.
+        var logItem = new ToolStripMenuItem("Write log file")
+        {
+            CheckOnClick = true,
+            Checked = _loggingEnabled,
+            ToolTipText = "Diagnostic log in %LOCALAPPDATA%; uncheck to stop all log writes",
+        };
+        logItem.CheckedChanged += (_, _) => SetLoggingEnabled(logItem.Checked);
+
         var exitItem = new ToolStripMenuItem("Exit");
         exitItem.Click += (_, _) => Application.Exit();
 
         menu.Items.Add(startItem);
         menu.Items.Add(themeItem);
         menu.Items.Add(timersItem);
+        menu.Items.Add(logItem);
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add(exitItem);
         ApplyThemeToMenu(menu, IsDarkEffective());
@@ -1280,8 +1308,7 @@ internal static partial class Program
         {
             var wp = new WINDOWPLACEMENT { length = Marshal.SizeOf<WINDOWPLACEMENT>() };
             if (!GetWindowPlacement(hwnd, ref wp)) return;
-            bool maximized = wp.showCmd == SW_SHOWMAXIMIZED
-                || (wp.showCmd == SW_SHOWMINIMIZED && (wp.flags & WPF_RESTORETOMAXIMIZED) != 0);
+            bool maximized = IsMaximizedPlacement(hwnd, wp, pseudoMaxCountsAsMax: true);
             // HIDE/DESTROY is the last moment the title is readable. The snapshot's
             // title can be one poll old, which records a renamed window under the
             // old name.
@@ -1775,6 +1802,46 @@ internal static partial class Program
             && (placement.showCmd == SW_SHOWMAXIMIZED
                 || (placement.showCmd == SW_SHOWMINIMIZED
                     && (placement.flags & WPF_RESTORETOMAXIMIZED) != 0));
+    }
+
+    // A window can carry showCmd == SW_SHOWMAXIMIZED (and WS_MAXIMIZE) while its
+    // visible rectangle is still the normal one. WinUI apps hit this when their
+    // first Maximize runs before the window is shown; SetWindowPlacement with
+    // SW_SHOWMAXIMIZED is then a no-op forever. A genuinely maximized window
+    // covers its monitor's work area, overhanging it only by its resize border.
+    internal static bool RectFillsWorkArea(RECT r, RECT work)
+    {
+        const int margin = 64;
+        return r.left <= work.left && r.top <= work.top
+            && r.right >= work.right && r.bottom >= work.bottom
+            && r.left >= work.left - margin && r.top >= work.top - margin
+            && r.right <= work.right + margin && r.bottom <= work.bottom + margin;
+    }
+
+    private static bool WindowFillsWorkArea(IntPtr hwnd)
+    {
+        try
+        {
+            if (!GetWindowRect(hwnd, out var r)) return false;
+            var monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            if (monitor == IntPtr.Zero) return false;
+            var info = new MONITORINFO { cbSize = Marshal.SizeOf<MONITORINFO>() };
+            if (!GetMonitorInfo(monitor, ref info)) return false;
+            return RectFillsWorkArea(r, info.rcWork);
+        }
+        catch { return false; }
+    }
+
+    // Placement-based test that also rejects the stuck pseudo-maximized state
+    // unless pseudoMaxCountsAsMax says the flag is to be trusted for this window.
+    private static bool IsMaximizedPlacement(IntPtr hwnd, in WINDOWPLACEMENT placement,
+        bool pseudoMaxCountsAsMax = false)
+    {
+        if (placement.showCmd == SW_SHOWMINIMIZED)
+            return (placement.flags & WPF_RESTORETOMAXIMIZED) != 0;
+        if (placement.showCmd != SW_SHOWMAXIMIZED)
+            return false;
+        return pseudoMaxCountsAsMax || WindowFillsWorkArea(hwnd);
     }
 
     private static bool IsRestoreButtonPoint(IntPtr hwnd, Point p)
@@ -2547,6 +2614,13 @@ internal static partial class Program
             ShowWindow(hwnd, SW_SHOWMAXIMIZED); // placement unavailable: legacy path (activates)
             return;
         }
+        if (wp.showCmd == SW_SHOWMAXIMIZED && !WindowFillsWorkArea(hwnd))
+        {
+            // Stuck pseudo-maximized: SW_SHOWMAXIMIZED is a no-op while the
+            // window already reports maximized, so leave that state first.
+            wp.showCmd = SW_SHOWNORMAL;
+            SetWindowPlacement(hwnd, ref wp);
+        }
         wp.showCmd = SW_SHOWMAXIMIZED;
         SetWindowPlacement(hwnd, ref wp);
     }
@@ -2706,6 +2780,20 @@ internal static partial class Program
                 || Math.Abs(before.right - normal.right) > slack
                 || Math.Abs(before.bottom - normal.bottom) > slack;
         }
+        // A window reports maximized while its rectangle is still the normal one
+        // when a Maximize runs while the app is still starting (WinUI apps get
+        // stuck like this). Such a frame is only treated as not maximized while
+        // the window is inside its open grace; afterwards the flag is trusted,
+        // so an app that genuinely maximizes smaller than its work area (e.g.
+        // via WM_GETMINMAXINFO) is not re-maximized forever.
+        bool InPseudoMaxGrace(IntPtr hwnd) =>
+            !firstSeenAt.TryGetValue(hwnd, out var first)
+            || DateTime.Now - first <= reAssertGrace + teardownGrace;
+        // While a window is inside the open grace, an app that moves or resizes
+        // itself is still starting up: that is not the user arranging it.
+        bool InOpenGrace(IntPtr hwnd) =>
+            openRestoreAt.TryGetValue(hwnd, out var openedAt)
+            && DateTime.Now - openedAt <= reAssertGrace;
         var restoreWarned = new HashSet<IntPtr>(); // windows already warned about a stuck restore
         // Two snapshot dictionaries swap roles each full pass: previous (last
         // pass) and snapshotOutput (being built), so neither is reallocated.
@@ -2848,12 +2936,13 @@ internal static partial class Program
                     {
                         var placement = new WINDOWPLACEMENT { length = Marshal.SizeOf<WINDOWPLACEMENT>() };
                         if (!GetWindowPlacement(hwnd, ref placement)) return; // gone; the full pass records the close
-                        bool maximizedNow = placement.showCmd == SW_SHOWMAXIMIZED ||
-                            (placement.showCmd == SW_SHOWMINIMIZED && (placement.flags & WPF_RESTORETOMAXIMIZED) != 0);
+                        bool maximizedNow = IsMaximizedPlacement(hwnd, placement,
+                            pseudoMaxCountsAsMax: !InPseudoMaxGrace(hwnd));
                         // rcNormalPosition is the rect the window would restore to,
                         // whether it is maximized or not: keep it fresh so a user
                         // drag/resize/snap is detected below.
                         bool userArranged = !_displayChanged && !maximizedNow
+                            && !InOpenGrace(hwnd)
                             && intendedMaximized.Contains(hwnd)
                             && NormalRectChanged(hwnd, placement.rcNormalPosition);
                         if (IsValidNormalRect(placement.rcNormalPosition))
@@ -2921,7 +3010,7 @@ internal static partial class Program
                 _fullPassRequested = false;
                 bool sessionFlush = _sessionFlushRequested;
                 _sessionFlushRequested = false;
-                Snapshot(previous, hwndInstance, snapshotEntries, snapshotOutput);
+                Snapshot(previous, hwndInstance, snapshotEntries, snapshotOutput, InPseudoMaxGrace);
                 var current = snapshotOutput;
 
                 // Monitor configuration changed (resolution change, monitor
@@ -3100,7 +3189,7 @@ internal static partial class Program
                     // still waiting for its open decision resizes itself on startup;
                     // that is not the user, so ignore it until decided.
                     bool userArranged = !displayChanged && !info.Maximized
-                        && !restoreCandidates.Contains(hwnd)
+                        && !restoreCandidates.Contains(hwnd) && !InOpenGrace(hwnd)
                         && NormalRectChanged(hwnd, info.NormalBounds);
                     if (IsValidNormalRect(info.NormalBounds))
                         lastNormalBounds[hwnd] = info.NormalBounds;
@@ -3496,8 +3585,7 @@ internal static partial class Program
                 return false;
             if (arrangedWindows.Contains(hwnd))
                 return false; // closed normal: don't re-max a window the user closed as normal
-            bool opened = openRestoreAt.TryGetValue(hwnd, out var openedAt)
-                && DateTime.Now - openedAt <= reAssertGrace;
+            bool opened = InOpenGrace(hwnd);
             // The user put the window back to normal (caption button, double
             // click, drag, Win+Down, taskbar menu). Their restore is final: mark
             // the window arranged so the reopen gate and the restore retries stop
@@ -3518,12 +3606,24 @@ internal static partial class Program
             if (!opened && !intendedMaximized.Contains(hwnd))
                 return false;
             var placement = new WINDOWPLACEMENT { length = Marshal.SizeOf<WINDOWPLACEMENT>() };
-            if (!GetWindowPlacement(hwnd, ref placement) || placement.showCmd != SW_SHOWNORMAL)
-                return false; // minimized (or already moving): not a demote
+            if (!GetWindowPlacement(hwnd, ref placement)) return false;
+            // A window that reports maximized while its rectangle is still the
+            // normal one (WinUI apps after a Maximize during startup) looks
+            // maximized to every flag check but is not. Treat it as a demote so
+            // MaximizeNoSteal can leave that state and maximize for real.
+            bool pseudoMax = placement.showCmd == SW_SHOWMAXIMIZED && !WindowFillsWorkArea(hwnd);
+            if (placement.showCmd != SW_SHOWNORMAL && !pseudoMax)
+                return false; // minimized (or already moving/truly maximized): not a demote
             lastMaxAssert[hwnd] = DateTime.Now;
+            // Keep the window on the fast poll so the retry lands within the
+            // pseudo-max open grace (see InPseudoMaxGrace).
+            maximizedSince[hwnd] = DateTime.Now;
             unMaximizedSince.Remove(hwnd);
             lastStateAt[hwnd] = (true, DateTime.Now);
-            Log($"re-assert {hwnd:X} (demoted to normal without a user restore)");
+            if (!pseudoMax)
+                Log($"re-assert {hwnd:X} (demoted to normal without a user restore)");
+            else if (!lastShowCmd.TryGetValue(hwnd, out var prevShow) || prevShow != SW_SHOWMAXIMIZED)
+                Log($"re-max {hwnd:X} (reports maximized but does not fill the work area)");
             MaximizeNoSteal(hwnd);
             return true;
         }
@@ -3597,8 +3697,7 @@ internal static partial class Program
                 // when the snap happens before the first snapshot.
                 if (IsValidNormalRect(placement.rcNormalPosition))
                     lastNormalBounds[hwnd] = placement.rcNormalPosition;
-                bool maximized = placement.showCmd == SW_SHOWMAXIMIZED ||
-                    (placement.showCmd == SW_SHOWMINIMIZED && (placement.flags & WPF_RESTORETOMAXIMIZED) != 0);
+                bool maximized = IsMaximizedPlacement(hwnd, placement);
                 if (maximized)
                 {
                     // Opened maximized by itself (shortcut Run=Maximized or app
@@ -3808,7 +3907,8 @@ internal static partial class Program
     // output so both stay alive with their contents until the next pass.
     private static Dictionary<IntPtr, WinInfo> Snapshot(Dictionary<IntPtr, WinInfo> previous,
         Dictionary<IntPtr, (string BaseKey, int Instance)> hwndInstance,
-        List<IntPtr> entries, Dictionary<IntPtr, WinInfo> output)
+        List<IntPtr> entries, Dictionary<IntPtr, WinInfo> output,
+        Func<IntPtr, bool> inPseudoMaxGrace)
     {
         uint selfPid = (uint)Environment.ProcessId;
         entries.Clear();
@@ -3837,8 +3937,8 @@ internal static partial class Program
                 if (GetWindowPlacement(hwnd, ref placement))
                 {
                     showCmd = placement.showCmd;
-                    maximized = placement.showCmd == SW_SHOWMAXIMIZED ||
-                                (placement.showCmd == SW_SHOWMINIMIZED && (placement.flags & WPF_RESTORETOMAXIMIZED) != 0);
+                    maximized = IsMaximizedPlacement(hwnd, placement,
+                        pseudoMaxCountsAsMax: !inPseudoMaxGrace(hwnd));
                     normalBounds = placement.rcNormalPosition;
                 }
 
